@@ -2,12 +2,20 @@
 
 package blurhash
 
-import "simd/archsimd"
+import (
+	"simd/archsimd"
+	"unsafe"
+)
 
 // This file uses the experimental simd/archsimd package (GOEXPERIMENT=simd),
 // which currently only supports amd64 (AVX/AVX2/AVX-512). The kernels use
 // 8-wide float32 vectors (AVX2) and FMA. Without the GOEXPERIMENT or on CPUs
 // lacking AVX2+FMA the build falls back to the scalar kernels.
+//
+// The hot loops load and store vectors through *[8]float32 obtained from
+// unsafe.Pointer arithmetic instead of archsimd's Load*/StoreSlice helpers:
+// the slice helpers carry a bounds check (and a panic branch) per access,
+// which made the loop body ~5x larger and cost most of the speedup.
 
 const haveSIMD = true
 
@@ -30,28 +38,42 @@ func encodeRow(cosX []float32, nx, w int, lr, lg, lb, rowR, rowG, rowB []float32
 		encodeRowScalar(cosX, nx, w, lr, lg, lb, rowR, rowG, rowB)
 		return
 	}
+	n16 := w &^ 15 // elements handled by the 16-wide main loop
+	n8 := w &^ 7   // elements handled by the vector loops (16 + optional 8)
 	for i := 0; i < nx; i++ {
-		cx := cosX[i*w : i*w+w : i*w+w]
+		pCos := unsafe.Pointer(&cosX[i*w])
+		pR := unsafe.Pointer(&lr[0])
+		pG := unsafe.Pointer(&lg[0])
+		pB := unsafe.Pointer(&lb[0])
+
 		var r0, r1, g0, g1, b0, b1 archsimd.Float32x8
 		x := 0
-		for ; x+15 < w; x += 16 {
-			c0 := archsimd.LoadFloat32x8Slice(cx[x:])
-			c1 := archsimd.LoadFloat32x8Slice(cx[x+8:])
-			r0 = c0.MulAdd(archsimd.LoadFloat32x8Slice(lr[x:]), r0)
-			g0 = c0.MulAdd(archsimd.LoadFloat32x8Slice(lg[x:]), g0)
-			b0 = c0.MulAdd(archsimd.LoadFloat32x8Slice(lb[x:]), b0)
-			r1 = c1.MulAdd(archsimd.LoadFloat32x8Slice(lr[x+8:]), r1)
-			g1 = c1.MulAdd(archsimd.LoadFloat32x8Slice(lg[x+8:]), g1)
-			b1 = c1.MulAdd(archsimd.LoadFloat32x8Slice(lb[x+8:]), b1)
+		for ; x < n16; x += 16 {
+			c0 := archsimd.LoadFloat32x8((*[8]float32)(pCos))
+			c1 := archsimd.LoadFloat32x8((*[8]float32)(unsafe.Add(pCos, 32)))
+			r0 = c0.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(pR)), r0)
+			g0 = c0.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(pG)), g0)
+			b0 = c0.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(pB)), b0)
+			r1 = c1.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(unsafe.Add(pR, 32))), r1)
+			g1 = c1.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(unsafe.Add(pG, 32))), g1)
+			b1 = c1.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(unsafe.Add(pB, 32))), b1)
+			pCos = unsafe.Add(pCos, 64)
+			pR = unsafe.Add(pR, 64)
+			pG = unsafe.Add(pG, 64)
+			pB = unsafe.Add(pB, 64)
 		}
-		if x+7 < w {
-			c0 := archsimd.LoadFloat32x8Slice(cx[x:])
-			r0 = c0.MulAdd(archsimd.LoadFloat32x8Slice(lr[x:]), r0)
-			g0 = c0.MulAdd(archsimd.LoadFloat32x8Slice(lg[x:]), g0)
-			b0 = c0.MulAdd(archsimd.LoadFloat32x8Slice(lb[x:]), b0)
+		if x < n8 {
+			c0 := archsimd.LoadFloat32x8((*[8]float32)(pCos))
+			r0 = c0.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(pR)), r0)
+			g0 = c0.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(pG)), g0)
+			b0 = c0.MulAdd(archsimd.LoadFloat32x8((*[8]float32)(pB)), b0)
 			x += 8
 		}
-		sr, sg, sb := sum8(r0)+sum8(r1), sum8(g0)+sum8(g1), sum8(b0)+sum8(b1)
+
+		sr := sum8(r0.Add(r1))
+		sg := sum8(g0.Add(g1))
+		sb := sum8(b0.Add(b1))
+		cx := cosX[i*w : i*w+w : i*w+w]
 		for ; x < w; x++ {
 			c := cx[x]
 			sr += c * lr[x]
@@ -68,13 +90,22 @@ func decodeRow(cosX []float32, rr, rg, rb, dr, dg, db []float32, nx, w int) {
 		decodeRowScalar(cosX, rr, rg, rb, dr, dg, db, nx, w)
 		return
 	}
+	n16 := w &^ 15
+	n8 := w &^ 7
+	stride := uintptr(w) * 4
+
+	dR := unsafe.Pointer(&dr[0])
+	dG := unsafe.Pointer(&dg[0])
+	dB := unsafe.Pointer(&db[0])
+	cBase := unsafe.Pointer(&cosX[0])
+
 	x := 0
-	for ; x+15 < w; x += 16 {
+	for ; x < n16; x += 16 {
 		var r0, r1, g0, g1, b0, b1 archsimd.Float32x8
+		pCos := unsafe.Add(cBase, uintptr(x)*4)
 		for i := 0; i < nx; i++ {
-			cx := cosX[i*w+x : i*w+w]
-			c0 := archsimd.LoadFloat32x8Slice(cx)
-			c1 := archsimd.LoadFloat32x8Slice(cx[8:])
+			c0 := archsimd.LoadFloat32x8((*[8]float32)(pCos))
+			c1 := archsimd.LoadFloat32x8((*[8]float32)(unsafe.Add(pCos, 32)))
 			vr := archsimd.BroadcastFloat32x8(rr[i])
 			vg := archsimd.BroadcastFloat32x8(rg[i])
 			vb := archsimd.BroadcastFloat32x8(rb[i])
@@ -84,25 +115,33 @@ func decodeRow(cosX []float32, rr, rg, rb, dr, dg, db []float32, nx, w int) {
 			r1 = c1.MulAdd(vr, r1)
 			g1 = c1.MulAdd(vg, g1)
 			b1 = c1.MulAdd(vb, b1)
+			pCos = unsafe.Add(pCos, stride)
 		}
-		r0.StoreSlice(dr[x:])
-		g0.StoreSlice(dg[x:])
-		b0.StoreSlice(db[x:])
-		r1.StoreSlice(dr[x+8:])
-		g1.StoreSlice(dg[x+8:])
-		b1.StoreSlice(db[x+8:])
+		// r0/g0/b0 hold pixels x..x+7 and r1/g1/b1 hold x+8..x+15: store
+		// them as two consecutive vectors, do not add them together.
+		r0.Store((*[8]float32)(dR))
+		g0.Store((*[8]float32)(dG))
+		b0.Store((*[8]float32)(dB))
+		r1.Store((*[8]float32)(unsafe.Add(dR, 32)))
+		g1.Store((*[8]float32)(unsafe.Add(dG, 32)))
+		b1.Store((*[8]float32)(unsafe.Add(dB, 32)))
+		dR = unsafe.Add(dR, 64)
+		dG = unsafe.Add(dG, 64)
+		dB = unsafe.Add(dB, 64)
 	}
-	if x+7 < w {
+	if x < n8 {
 		var r0, g0, b0 archsimd.Float32x8
+		pCos := unsafe.Add(cBase, uintptr(x)*4)
 		for i := 0; i < nx; i++ {
-			c0 := archsimd.LoadFloat32x8Slice(cosX[i*w+x:])
+			c0 := archsimd.LoadFloat32x8((*[8]float32)(pCos))
 			r0 = c0.MulAdd(archsimd.BroadcastFloat32x8(rr[i]), r0)
 			g0 = c0.MulAdd(archsimd.BroadcastFloat32x8(rg[i]), g0)
 			b0 = c0.MulAdd(archsimd.BroadcastFloat32x8(rb[i]), b0)
+			pCos = unsafe.Add(pCos, stride)
 		}
-		r0.StoreSlice(dr[x:])
-		g0.StoreSlice(dg[x:])
-		b0.StoreSlice(db[x:])
+		r0.Store((*[8]float32)(dR))
+		g0.Store((*[8]float32)(dG))
+		b0.Store((*[8]float32)(dB))
 		x += 8
 	}
 	for ; x < w; x++ {

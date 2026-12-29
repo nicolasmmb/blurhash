@@ -35,22 +35,22 @@ func ExampleEncode() {
 		panic(err)
 	}
 	x, y, _ := bh.Components(hash)
-	fmt.Printf("%s (%d caracteres, %dx%d componentes)\n", hash, len(hash), x, y)
-	// Output: L$HVCg2Y$5Sgl|azjtf7gcfjfQfj (28 caracteres, 4x3 componentes)
+	fmt.Printf("%s (%d chars, %dx%d components)\n", hash, len(hash), x, y)
+	// Output: L$HVCg2Y$5Sgl|azjtf7gcfjfQfj (28 chars, 4x3 components)
 }
 
 func ExampleEncode_components() {
 	img := exampleImage(64, 48)
 
-	// 1x1 guarda só a cor média (6 caracteres); 9x9 guarda mais detalhe (166).
+	// 1x1 keeps only the average colour (6 chars); 9x9 keeps the most detail (166).
 	for _, c := range [][2]int{{1, 1}, {4, 3}, {9, 9}} {
 		hash, _ := bh.Encode(img, c[0], c[1])
-		fmt.Printf("%dx%d -> %d caracteres\n", c[0], c[1], len(hash))
+		fmt.Printf("%dx%d -> %d chars\n", c[0], c[1], len(hash))
 	}
 	// Output:
-	// 1x1 -> 6 caracteres
-	// 4x3 -> 28 caracteres
-	// 9x9 -> 166 caracteres
+	// 1x1 -> 6 chars
+	// 4x3 -> 28 chars
+	// 9x9 -> 166 chars
 }
 
 func ExampleDecode() {
@@ -59,16 +59,16 @@ func ExampleDecode() {
 		panic(err)
 	}
 	c := img.RGBAAt(32, 16)
-	fmt.Printf("%dx%d, opaco=%v, centro=rgb(%d,%d,%d)\n",
+	fmt.Printf("%dx%d, opaque=%v, center=rgb(%d,%d,%d)\n",
 		img.Bounds().Dx(), img.Bounds().Dy(), c.A == 255, c.R, c.G, c.B)
-	// Output: 64x32, opaco=true, centro=rgb(214,205,194)
+	// Output: 64x32, opaque=true, center=rgb(214,205,194)
 }
 
 func ExampleDecodePunch() {
 	const hash = "L6PZfSi_.AyE_3t7t7R**0o#DgR4"
 
-	// punch escala os componentes AC: 0 achata na cor média (só o DC),
-	// 1 é o padrão e valores maiores aumentam o contraste.
+	// punch scales the AC components: 0 flattens to the average colour (DC only),
+	// 1 is the default and larger values increase contrast.
 	flat, _ := bh.DecodePunch(hash, 32, 32, 0)
 	contrast, _ := bh.DecodePunch(hash, 32, 32, 2)
 
@@ -84,27 +84,27 @@ func ExampleDecodePunch() {
 func ExampleDecodeInto() {
 	canvas := image.NewRGBA(image.Rect(0, 0, 48, 32))
 
-	// Decodifica direto no canvas, sem alocar uma imagem nova.
+	// Decode straight into the canvas, without allocating a new image.
 	if err := bh.DecodeInto(canvas, "L6PZfSi_.AyE_3t7t7R**0o#DgR4", 1); err != nil {
 		panic(err)
 	}
-	fmt.Println("primeiro:", canvas.RGBAAt(0, 0))
+	fmt.Println("first: ", canvas.RGBAAt(0, 0))
 
-	// Reutilizar o mesmo canvas sobrescreve todos os pixels.
+	// Reusing the same canvas overwrites every pixel.
 	if err := bh.DecodeInto(canvas, "LEHV6nWB2yk8pyo0adR*.7kCMdnj", 1.5); err != nil {
 		panic(err)
 	}
-	fmt.Println("segundo: ", canvas.RGBAAt(0, 0))
+	fmt.Println("second:", canvas.RGBAAt(0, 0))
 	// Output:
-	// primeiro: {229 228 226 255}
-	// segundo:  {126 170 189 255}
+	// first:  {229 228 226 255}
+	// second: {126 170 189 255}
 }
 
 func ExampleEncoder() {
-	enc := bh.NewEncoder() // zero value pronto para uso
-	enc.Workers = 4        // 1 = sequencial; < 1 = GOMAXPROCS
+	enc := bh.NewEncoder() // the zero value is ready to use
+	enc.Workers = 4        // 1 = sequential; < 1 = GOMAXPROCS
 
-	// O mesmo Encoder reutiliza tabelas de cosseno e buffers entre chamadas.
+	// The same Encoder reuses cosine tables and buffers across calls.
 	h1, err := enc.Encode(exampleImage(64, 48), 4, 3)
 	if err != nil {
 		panic(err)
@@ -121,7 +121,7 @@ func ExampleEncoder() {
 }
 
 func ExampleDecoder() {
-	dec := bh.NewDecoder() // zero value pronto para uso
+	dec := bh.NewDecoder() // the zero value is ready to use
 	dec.Workers = 4
 
 	canvas := image.NewRGBA(image.Rect(0, 0, 64, 32))
@@ -136,18 +136,18 @@ func ExampleComponents() {
 	const hash = "L6PZfSi_.AyE_3t7t7R**0o#DgR4"
 
 	x, y, err := bh.Components(hash)
-	fmt.Println("componentes:", x, y, "erro:", err)
-	fmt.Println("válido:", bh.IsValid(hash), bh.IsValid("nope"))
+	fmt.Println("components:", x, y, "error:", err)
+	fmt.Println("valid:", bh.IsValid(hash), bh.IsValid("nope"))
 
-	// Decode rejeita o hash inválido; erros são sentinelas embrulhadas com %w.
+	// Decode rejects the invalid hash; errors are sentinels wrapped with %w.
 	_, err = bh.Decode("nope", 32, 32)
-	fmt.Println("é ErrInvalidHash:", errors.Is(err, bh.ErrInvalidHash))
-	fmt.Println("erro:", err)
+	fmt.Println("is ErrInvalidHash:", errors.Is(err, bh.ErrInvalidHash))
+	fmt.Println("error:", err)
 	// Output:
-	// componentes: 4 3 erro: <nil>
-	// válido: true false
-	// é ErrInvalidHash: true
-	// erro: blurhash: invalid hash: too short (4 bytes)
+	// components: 4 3 error: <nil>
+	// valid: true false
+	// is ErrInvalidHash: true
+	// error: blurhash: invalid hash: too short (4 bytes)
 }
 
 func ExampleDecode_png() {
@@ -156,8 +156,8 @@ func ExampleDecode_png() {
 		panic(err)
 	}
 
-	// *image.RGBA é um image.Image comum: pode ir direto para png.Encode,
-	// jpeg.Encode, draw.Draw, etc.
+	// *image.RGBA is a regular image.Image: it can go straight to png.Encode,
+	// jpeg.Encode, draw.Draw, and so on.
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		panic(err)
@@ -167,18 +167,18 @@ func ExampleDecode_png() {
 }
 
 func ExampleEncode_error() {
-	// Componentes fora de 1..9 são rejeitados (use errors.Is com os sentinelas).
+	// Components outside 1..9 are rejected (use errors.Is with the sentinels).
 	_, err := bh.Encode(exampleImage(32, 32), 10, 3)
-	fmt.Println("é ErrInvalidComponents:", errors.Is(err, bh.ErrInvalidComponents))
+	fmt.Println("is ErrInvalidComponents:", errors.Is(err, bh.ErrInvalidComponents))
 	fmt.Println(err)
 
-	// Decode também valida dimensões.
+	// Decode also validates its dimensions.
 	_, err = bh.Decode("L6PZfSi_.AyE_3t7t7R**0o#DgR4", 0, 32)
-	fmt.Println("é ErrInvalidDimensions:", errors.Is(err, bh.ErrInvalidDimensions))
+	fmt.Println("is ErrInvalidDimensions:", errors.Is(err, bh.ErrInvalidDimensions))
 	fmt.Println(err)
 	// Output:
-	// é ErrInvalidComponents: true
+	// is ErrInvalidComponents: true
 	// blurhash: components must be between 1 and 9: got x=10 y=3
-	// é ErrInvalidDimensions: true
+	// is ErrInvalidDimensions: true
 	// blurhash: dimensions must be positive: got width=0 height=32
 }

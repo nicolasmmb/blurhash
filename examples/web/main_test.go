@@ -2,10 +2,9 @@ package main
 
 import (
 	"bytes"
-	"encoding/base64"
-	"html"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"mime/multipart"
@@ -93,17 +92,68 @@ func postForm(t *testing.T, ts *httptest.Server, path string, values url.Values)
 	return resp, string(body)
 }
 
-var hashRE = regexp.MustCompile(`id="hash-text">([^<]+)<`)
-
-func TestIndex(t *testing.T) {
-	ts := newTestServer(t)
-	resp, err := http.Get(ts.URL + "/")
+func getBody(t *testing.T, rawURL string) (*http.Response, string) {
+	t.Helper()
+	resp, err := http.Get(rawURL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	html := string(body)
+	return resp, string(body)
+}
+
+var (
+	hashRE  = regexp.MustCompile(`id="hash-text">([^<]+)<`)
+	idRE    = regexp.MustCompile(`name="id" value="([^"]+)"`)
+	nonceRE = regexp.MustCompile(`delay=\d+&amp;v=([a-z0-9]+)`)
+)
+
+// uploadImage posts an image to /encode and returns the response body, the
+// hash and the fade simulation id.
+func uploadImage(t *testing.T, ts *httptest.Server, w, h, x, y int) (body, hash, id string) {
+	t.Helper()
+	file := gradientPNG(t, w, h)
+	resp, body := postMultipart(t, ts, "/encode", map[string]string{"x": itoa(x), "y": itoa(y)}, "img.png", file)
+	if resp.StatusCode != 200 {
+		t.Fatalf("encode status = %d", resp.StatusCode)
+	}
+	if strings.Contains(body, "alert err") {
+		t.Fatalf("encode returned an error: %s", body)
+	}
+	m := hashRE.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("no hash in encode response: %s", body)
+	}
+	im := idRE.FindStringSubmatch(body)
+	if im == nil {
+		t.Fatalf("no fade id in encode response: %s", body)
+	}
+	return body, m[1], im[1]
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	if neg {
+		b = append([]byte{'-'}, b...)
+	}
+	return string(b)
+}
+
+func TestIndex(t *testing.T) {
+	ts := newTestServer(t)
+	resp, body := getBody(t, ts.URL+"/")
 	if resp.StatusCode != 200 {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
@@ -116,124 +166,295 @@ func TestIndex(t *testing.T) {
 		`id="decode-form"`,
 		"L6PZfSi_.AyE_3t7t7R**0o#DgR4",
 		`hx-trigger="load"`,
-		"usar imagem de exemplo",
+		`type="file" name="image"`,
+		"Gerar hash e ver fade",
 	} {
-		if !strings.Contains(html, want) {
+		if !strings.Contains(body, want) {
 			t.Errorf("index.html is missing %q", want)
 		}
 	}
-	// The Go template directives must have been executed, not served raw.
-	if strings.Contains(html, "{{") {
-		t.Errorf("index.html still contains template directives")
-	}
-	if strings.Contains(html, "{{define") {
-		t.Errorf("index.html leaked a template definition")
-	}
-}
-
-func TestEncodeSample(t *testing.T) {
-	ts := newTestServer(t)
-	resp, body := postMultipart(t, ts, "/encode?sample=1", map[string]string{"x": "4", "y": "3"}, "", nil)
-	if resp.StatusCode != 200 {
-		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
-	}
-	m := hashRE.FindStringSubmatch(body)
-	if m == nil {
-		t.Fatalf("no hash in response: %s", body)
-	}
-	hash := m[1]
-	if !bh.IsValid(hash) {
-		t.Fatalf("invalid hash %q", hash)
-	}
-	x, y, _ := bh.Components(hash)
-	if x != 4 || y != 3 {
-		t.Errorf("components = %dx%d, want 4x3", x, y)
-	}
-	if len(hash) != 4+2*4*3 {
-		t.Errorf("hash length = %d", len(hash))
-	}
-	for _, want := range []string{
-		"data:image/png;base64,",
-		"/img?hash=" + url.QueryEscape(hash),
-		"decodificar este hash",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("encode fragment is missing %q", want)
+	// The procedural examples were removed: no sample button, no demo panel.
+	for _, unwanted := range []string{"usar imagem de exemplo", "sunset", "oceano\"", "Pôr do sol", "Cidade à noite", "fade-form\""} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("index.html still contains %q", unwanted)
 		}
 	}
+	if strings.Contains(body, "{{") {
+		t.Errorf("index.html still contains template directives")
+	}
 }
 
-func TestEncodeUpload(t *testing.T) {
+func TestEncodeUploadShowsHashAndFade(t *testing.T) {
 	ts := newTestServer(t)
-	file := gradientPNG(t, 160, 100)
-	resp, body := postMultipart(t, ts, "/encode", map[string]string{"x": "5", "y": "2"}, "grad.png", file)
-	if resp.StatusCode != 200 {
-		t.Fatalf("status = %d", resp.StatusCode)
-	}
-	m := hashRE.FindStringSubmatch(body)
-	if m == nil {
-		t.Fatalf("no hash in response: %s", body)
-	}
-	x, y, err := bh.Components(m[1])
+	body, hash, id := uploadImage(t, ts, 160, 100, 5, 2)
+
+	x, y, err := bh.Components(hash)
 	if err != nil || x != 5 || y != 2 {
 		t.Fatalf("components = (%d,%d,%v), want 5x2", x, y, err)
 	}
-	// The hash must be identical to encoding the uploaded image directly.
-	decoded, err := png.Decode(bytes.NewReader(file))
+	if want, _ := bh.Encode(decodePNG(t, gradientPNG(t, 160, 100)), 5, 2); hash != want {
+		t.Errorf("hash = %q, want %q", hash, want)
+	}
+
+	// The result carries the fade simulation for the uploaded image.
+	for _, want := range []string{
+		`class="ph"`,
+		`class="real"`,
+		`onload="fadeIn(this)"`,
+		`onerror="fadeErr(this)"`,
+		`name="id" value="` + id + `"`,
+		`/real?id=` + id + `&amp;delay=1500&amp;v=`,
+		`/real?id=` + id + `&amp;delay=0`,
+		"1.5 s",
+		`aspect-ratio: 160 / 100`,
+		// preview placeholder: 160x100 image, so the preview is 160x100 too
+		`/img?hash=`,
+		`&amp;w=160&amp;h=100&amp;punch=1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("encode result is missing %q", want)
+		}
+	}
+
+	// The placeholder <img> must be a real PNG of the right size.
+	phRE := regexp.MustCompile(`class="ph" src="([^"]+)"`)
+	ph := phRE.FindStringSubmatch(body)
+	if ph == nil {
+		t.Fatal("no placeholder src")
+	}
+	resp, err := http.Get(ts.URL + strings.ReplaceAll(ph[1], "&amp;", "&"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := bh.Encode(decoded, 5, 2)
+	defer resp.Body.Close()
+	img, err := png.Decode(resp.Body)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("placeholder is not a PNG: %v", err)
 	}
-	if m[1] != want {
-		t.Errorf("hash = %q, want %q", m[1], want)
+	if b := img.Bounds(); b.Dx() != 160 || b.Dy() != 100 {
+		t.Errorf("placeholder bounds = %v, want 160x100", b)
 	}
-	// The thumbnail data URI must be present and decode as a PNG (the
-	// template HTML-escapes "+" as &#43;, which browsers decode automatically).
-	_, b64, ok := strings.Cut(html.UnescapeString(body), "data:image/png;base64,")
-	if !ok {
-		t.Fatal("missing thumbnail data URI")
+}
+
+func TestEncodePreviewCapsAt360(t *testing.T) {
+	ts := newTestServer(t)
+	body, _, _ := uploadImage(t, ts, 800, 500, 4, 3)
+	if !strings.Contains(body, `aspect-ratio: 360 / 225`) {
+		t.Errorf("800x500 should give a 360x225 preview, got: %s", firstLineWith(body, "aspect-ratio"))
 	}
-	b64, _, _ = strings.Cut(b64, `"`)
-	raw, err := base64.StdEncoding.DecodeString(b64)
+	if !strings.Contains(body, `&amp;w=360&amp;h=225&amp;punch=1`) {
+		t.Errorf("placeholder URL should request 360x225: %s", firstLineWith(body, "class=\"ph\""))
+	}
+}
+
+func firstLineWith(s, sub string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, sub) {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
+func decodePNG(t *testing.T, raw []byte) image.Image {
+	t.Helper()
+	img, err := png.Decode(bytes.NewReader(raw))
 	if err != nil {
-		t.Fatalf("thumbnail base64: %v", err)
+		t.Fatalf("png.Decode: %v", err)
 	}
-	if _, err := png.Decode(bytes.NewReader(raw)); err != nil {
-		t.Fatalf("thumbnail is not a PNG: %v", err)
-	}
+	return img
 }
 
 func TestEncodeClampsComponents(t *testing.T) {
 	ts := newTestServer(t)
-	// Out-of-range values are clamped instead of failing the form.
-	_, body := postMultipart(t, ts, "/encode?sample=1", map[string]string{"x": "99", "y": "0"}, "", nil)
-	m := hashRE.FindStringSubmatch(body)
-	if m == nil {
-		t.Fatalf("no hash: %s", body)
-	}
-	x, y, _ := bh.Components(m[1])
+	body, hash, _ := uploadImage(t, ts, 64, 48, 99, 0)
+	x, y, _ := bh.Components(hash)
 	if x != 9 || y != 1 {
 		t.Errorf("components = %dx%d, want 9x1", x, y)
+	}
+	if strings.Contains(body, "alert err") {
+		t.Errorf("clamped encode should not error: %s", body)
 	}
 }
 
 func TestEncodeErrors(t *testing.T) {
 	ts := newTestServer(t)
-	// No file and no sample flag.
+
+	// No file.
 	_, body := postMultipart(t, ts, "/encode", map[string]string{"x": "4", "y": "3"}, "", nil)
 	if !strings.Contains(body, "alert err") {
-		t.Errorf("missing error box: %s", body)
+		t.Errorf("missing error box for no file: %s", body)
 	}
-	if strings.Contains(body, "hash-text") {
-		t.Errorf("error response should not contain a hash")
+	if strings.Contains(body, "hash-text") || strings.Contains(body, "fade-area") {
+		t.Errorf("error response should not contain a hash or fade area")
 	}
+
 	// Not an image.
 	_, body = postMultipart(t, ts, "/encode", map[string]string{"x": "4", "y": "3"}, "x.png", []byte("definitely not a png"))
 	if !strings.Contains(body, "alert err") {
 		t.Errorf("missing error box for invalid image: %s", body)
+	}
+	if strings.Contains(body, "fade-area") {
+		t.Errorf("invalid image should not produce a fade area")
+	}
+}
+
+func TestFadeEndpoint(t *testing.T) {
+	ts := newTestServer(t)
+	_, hash, id := uploadImage(t, ts, 800, 500, 4, 3)
+
+	resp, body := getBody(t, ts.URL+"/fade?id="+id+"&delay=600")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	for _, want := range []string{
+		`id="fade-area"`,
+		`name="id" value="` + id + `"`,
+		`/real?id=` + id + `&amp;delay=600&amp;v=`,
+		"600 ms",
+		`aspect-ratio: 360 / 225`,
+		`<option value="600" selected>`,
+		`class="ph"`,
+		`class="real"`,
+		`src="/img?hash=` + url.QueryEscape(hash) + `&amp;w=360&amp;h=225&amp;punch=1"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("fade fragment is missing %q", want)
+		}
+	}
+	if !strings.Contains(body, `hx-get="/fade"`) || !strings.Contains(body, `hx-target="#fade-area"`) {
+		t.Errorf("fade fragment lost its htmx wiring")
+	}
+
+	// A second render must use a new nonce so the browser really reloads.
+	_, body2 := getBody(t, ts.URL+"/fade?id="+id+"&delay=600")
+	n1, n2 := nonceRE.FindStringSubmatch(body), nonceRE.FindStringSubmatch(body2)
+	if n1 == nil || n2 == nil {
+		t.Fatalf("no nonce found in fade output")
+	}
+	if n1[1] == n2[1] {
+		t.Errorf("nonce did not change between renders (%q)", n1[1])
+	}
+
+	// Delay clamping and formatting.
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"delay=999999", []string{"delay=10000&amp;v=", "10.0 s"}},
+		{"delay=-5", []string{"delay=0&amp;v=", "0 ms", `<option value="600">`}},
+		{"delay=abc", []string{"delay=1500&amp;v=", "1.5 s", `<option value="1500" selected>`}},
+		{"delay=3000", []string{"delay=3000&amp;v=", "3.0 s", `<option value="3000" selected>`}},
+	} {
+		_, b := getBody(t, ts.URL+"/fade?id="+id+"&"+tc.query)
+		for _, want := range tc.want {
+			if !strings.Contains(b, want) {
+				t.Errorf("%s: fade output is missing %q", tc.query, want)
+			}
+		}
+	}
+
+	// Unknown or missing id -> friendly error fragment.
+	for _, q := range []string{"?id=deadbeef", "", "?id="} {
+		resp, b := getBody(t, ts.URL+"/fade"+q)
+		if resp.StatusCode != 200 {
+			t.Errorf("/fade%s: status = %d, want 200", q, resp.StatusCode)
+		}
+		if !strings.Contains(b, "alert err") {
+			t.Errorf("/fade%s: expected an error box, got %s", q, b)
+		}
+		if strings.Contains(b, `class="real"`) {
+			t.Errorf("/fade%s: expired id should not render a tile", q)
+		}
+	}
+}
+
+func TestReal(t *testing.T) {
+	ts := newTestServer(t)
+
+	// The stored "real" image is the uploaded picture, capped at 1280 wide.
+	_, _, idBig := uploadImage(t, ts, 1600, 1000, 4, 3)
+	resp, err := http.Get(ts.URL + "/real?id=" + idBig + "&delay=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "image/jpeg" {
+		t.Errorf("Content-Type = %q, want image/jpeg", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	img, err := jpeg.Decode(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	if b := img.Bounds(); b.Dx() != 1280 || b.Dy() != 800 {
+		t.Errorf("stored image bounds = %v, want 1280x800", b)
+	}
+
+	// Small uploads are stored at their original size.
+	_, _, idSmall := uploadImage(t, ts, 80, 60, 4, 3)
+	resp, err = http.Get(ts.URL + "/real?id=" + idSmall + "&delay=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err = jpeg.Decode(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	if b := img.Bounds(); b.Dx() != 80 || b.Dy() != 60 {
+		t.Errorf("stored image bounds = %v, want 80x60", b)
+	}
+
+	// The artificial delay must actually be applied.
+	start := time.Now()
+	resp, err = http.Get(ts.URL + "/real?id=" + idSmall + "&delay=150")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if d := time.Since(start); d < 130*time.Millisecond {
+		t.Errorf("delay=150 returned after %v, expected >= 130ms", d)
+	}
+
+	// Unknown id is a 404.
+	resp, err = http.Get(ts.URL + "/real?id=nope&delay=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown id: status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestImageStoreEvictsOldest(t *testing.T) {
+	st := newImageStore()
+	var ids []string
+	for i := 0; i < maxStoredImages+4; i++ {
+		ids = append(ids, st.put(storedImage{hash: "h"}))
+	}
+	if got := st.count(); got != maxStoredImages {
+		t.Fatalf("count = %d, want %d", got, maxStoredImages)
+	}
+	for i, id := range ids {
+		_, ok := st.get(id)
+		want := i >= 4
+		if ok != want {
+			t.Errorf("id #%d present = %v, want %v", i, ok, want)
+		}
+	}
+	if _, ok := st.get(""); ok {
+		t.Error("empty id should not be found")
+	}
+	if _, ok := st.get("missing"); ok {
+		t.Error("unknown id should not be found")
 	}
 }
 
@@ -370,20 +591,6 @@ func TestImgClampsAndRejects(t *testing.T) {
 	}
 }
 
-func TestSampleImage(t *testing.T) {
-	img := sampleImage()
-	if b := img.Bounds(); b.Dx() != 640 || b.Dy() != 400 {
-		t.Fatalf("sample bounds = %v, want 640x400", b)
-	}
-	hash, err := bh.Encode(img, 4, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bh.IsValid(hash) {
-		t.Fatalf("sample hash %q is invalid", hash)
-	}
-}
-
 func TestResizeToWidth(t *testing.T) {
 	src := image.NewNRGBA(image.Rect(0, 0, 800, 400))
 	for y := 0; y < 400; y++ {
@@ -395,7 +602,7 @@ func TestResizeToWidth(t *testing.T) {
 	if b := thumb.Bounds(); b.Dx() != 200 || b.Dy() != 100 {
 		t.Fatalf("thumb bounds = %v, want 200x100", b)
 	}
-	if got := color.NRGBAModel.Convert(thumb.At(50, 50)).(color.NRGBA); got.R != 200 || got.A != 255 {
+	if got := thumb.NRGBAAt(50, 50); got.R != 200 || got.G != 200 || got.B != 200 || got.A != 255 {
 		t.Errorf("thumb pixel = %v, want opaque 200", got)
 	}
 	// Smaller than the limit: kept as is.
@@ -403,177 +610,10 @@ func TestResizeToWidth(t *testing.T) {
 	if b := small.Bounds(); b.Dx() != 50 || b.Dy() != 20 {
 		t.Errorf("small bounds = %v, want 50x20", b)
 	}
-}
-
-func TestFadeFragment(t *testing.T) {
-	ts := newTestServer(t)
-	resp, err := http.Get(ts.URL + "/fade")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	html := string(body)
-	if resp.StatusCode != 200 {
-		t.Fatalf("status = %d", resp.StatusCode)
-	}
-
-	if got := strings.Count(html, `class="loadtile"`); got != len(demos) {
-		t.Errorf("tiles = %d, want %d", got, len(demos))
-	}
-	for _, want := range []string{
-		`class="ph"`,
-		`class="real"`,
-		`onload="fadeIn(this)"`,
-		`onerror="fadeErr(this)"`,
-		"/real?name=sunset&amp;w=640&amp;h=400&amp;delay=1500&amp;v=",
-		"/real?name=ocean&amp;w=640&amp;h=400&amp;delay=1500&amp;v=",
-		"/real?name=city&amp;w=640&amp;h=400&amp;delay=1500&amp;v=",
-		"1.5 s",
-	} {
-		if !strings.Contains(html, want) {
-			t.Errorf("fade fragment is missing %q", want)
-		}
-	}
-
-	// Every placeholder hash must be a valid blurhash and its /img must load.
-	re := regexp.MustCompile(`/img\?hash=([^&"]+)&amp;w=64&amp;h=40`)
-	ms := re.FindAllStringSubmatch(html, -1)
-	if len(ms) != len(demos) {
-		t.Fatalf("placeholder images = %d, want %d", len(ms), len(demos))
-	}
-	for _, m := range ms {
-		hash, _ := url.QueryUnescape(m[1])
-		if !bh.IsValid(hash) {
-			t.Errorf("placeholder hash %q is invalid", hash)
-		}
-		r, err := http.Get(ts.URL + "/img?hash=" + m[1] + "&w=64&h=40")
-		if err != nil {
-			t.Fatal(err)
-		}
-		img, err := png.Decode(r.Body)
-		r.Body.Close()
-		if err != nil {
-			t.Fatalf("placeholder /img (hash=%q raw=%q): %v", hash, m[1], err)
-		}
-		if b := img.Bounds(); b.Dx() != 64 || b.Dy() != 40 {
-			t.Errorf("placeholder bounds = %v, want 64x40", b)
-		}
-	}
-
-	// The nonce must change between renders so "reiniciar" really reloads.
-	r2, err := http.Get(ts.URL + "/fade")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b2, _ := io.ReadAll(r2.Body)
-	r2.Body.Close()
-	if string(b2) == html {
-		t.Error("two renders produced identical fragments (no cache-busting nonce)")
-	}
-}
-
-func TestFadeDelayClampAndFormat(t *testing.T) {
-	ts := newTestServer(t)
-	get := func(q string) string {
-		resp, err := http.Get(ts.URL + "/fade?" + q)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
-		return string(b)
-	}
-	if b := get("delay=999999"); !strings.Contains(b, "delay=10000&amp;v=") || !strings.Contains(b, "10.0 s") {
-		t.Errorf("delay=999999 was not clamped to 10 s: %s", b)
-	}
-	if b := get("delay=-50"); !strings.Contains(b, "delay=0&amp;v=") || !strings.Contains(b, "0 ms") {
-		t.Errorf("delay=-50 was not clamped to 0: %s", b)
-	}
-	if b := get("delay=abc"); !strings.Contains(b, "delay=1500&amp;v=") {
-		t.Errorf("invalid delay did not fall back to 1500: %s", b)
-	}
-	if b := get("delay=600"); !strings.Contains(b, "delay=600&amp;v=") || !strings.Contains(b, "600 ms") {
-		t.Errorf("delay=600 not rendered as 600 ms: %s", b)
-	}
-}
-
-func TestReal(t *testing.T) {
-	ts := newTestServer(t)
-	get := func(q string) (*http.Response, image.Image) {
-		t.Helper()
-		resp, err := http.Get(ts.URL + "/real?" + q)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			t.Fatalf("%s: status = %d", q, resp.StatusCode)
-		}
-		if ct := resp.Header.Get("Content-Type"); ct != "image/png" {
-			t.Errorf("%s: Content-Type = %q", q, ct)
-		}
-		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
-			t.Errorf("%s: Cache-Control = %q, want no-store", q, cc)
-		}
-		img, err := png.Decode(resp.Body)
-		if err != nil {
-			t.Fatalf("%s: png.Decode: %v", q, err)
-		}
-		return resp, img
-	}
-
-	for _, name := range []string{"sunset", "ocean", "city"} {
-		_, img := get("name=" + name + "&delay=0")
-		if b := img.Bounds(); b.Dx() != 640 || b.Dy() != 400 {
-			t.Errorf("%s: bounds = %v, want 640x400", name, b)
-		}
-	}
-
-	// Requested size is honored (and clamped to [8, 1024]).
-	if _, img := get("name=city&w=320&h=200&delay=0"); img.Bounds().Dx() != 320 || img.Bounds().Dy() != 200 {
-		t.Errorf("resized bounds = %v, want 320x200", img.Bounds())
-	}
-	if _, img := get("name=city&w=5000&h=1&delay=0"); img.Bounds().Dx() != 1024 || img.Bounds().Dy() != 8 {
-		t.Errorf("clamped bounds = %v, want 1024x8", img.Bounds())
-	}
-
-	// The artificial delay must actually be applied.
-	start := time.Now()
-	get("name=sunset&w=64&h=40&delay=150")
-	if d := time.Since(start); d < 130*time.Millisecond {
-		t.Errorf("delay=150 returned after %v, expected >= 130ms", d)
-	}
-
-	// Unknown demo name is a 404.
-	resp, err := http.Get(ts.URL + "/real?name=nope&delay=0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("unknown name: status = %d, want 404", resp.StatusCode)
-	}
-}
-
-func TestDemoImages(t *testing.T) {
-	seen := map[string]string{}
-	for _, d := range demos {
-		img := d.draw()
-		if b := img.Bounds(); b.Dx() != 640 || b.Dy() != 400 {
-			t.Errorf("%s: bounds = %v, want 640x400", d.name, b)
-		}
-		hash, err := bh.Encode(img, d.x, d.y)
-		if err != nil {
-			t.Fatalf("%s: %v", d.name, err)
-		}
-		if !bh.IsValid(hash) {
-			t.Errorf("%s: invalid hash %q", d.name, hash)
-		}
-		if other, dup := seen[hash]; dup {
-			t.Errorf("%s and %s produce the same hash %q", d.name, other, hash)
-		}
-		seen[hash] = d.name
+	// Odd aspect ratios keep a sensible height.
+	tall := resizeToWidth(image.NewNRGBA(image.Rect(0, 0, 300, 999)), 100)
+	if b := tall.Bounds(); b.Dx() != 100 || b.Dy() != 333 {
+		t.Errorf("tall bounds = %v, want 100x333", b)
 	}
 }
 
@@ -585,21 +625,5 @@ func TestFormatDelay(t *testing.T) {
 		if got := formatDelay(tc.ms); got != tc.want {
 			t.Errorf("formatDelay(%d) = %q, want %q", tc.ms, got, tc.want)
 		}
-	}
-}
-
-func TestResizeTo(t *testing.T) {
-	src := image.NewNRGBA(image.Rect(0, 0, 80, 40))
-	for y := 0; y < 40; y++ {
-		for x := 0; x < 80; x++ {
-			src.SetNRGBA(x, y, color.NRGBA{R: 10, G: 120, B: 240, A: 255})
-		}
-	}
-	dst := resizeTo(src, 16, 8)
-	if b := dst.Bounds(); b.Dx() != 16 || b.Dy() != 8 {
-		t.Fatalf("bounds = %v, want 16x8", b)
-	}
-	if c := dst.NRGBAAt(3, 3); c.R != 10 || c.G != 120 || c.B != 240 || c.A != 255 {
-		t.Errorf("pixel = %v", c)
 	}
 }

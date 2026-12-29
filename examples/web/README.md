@@ -1,13 +1,12 @@
 # BlurHash POC — Go + htmx
 
-POC mínima para ver o hash sendo gerado e decodificado no browser:
+POC mínima para ver o hash sendo gerado, o placeholder virando a sua imagem com fade e o hash sendo decodificado no browser:
 
-- **Imagem → hash**: escolha um PNG/JPEG/GIF (ou clique em “usar imagem de exemplo”), escolha os componentes X/Y e veja o hash gerado, o tempo do `Encode` e o hash já decodificado ao lado da imagem original.
-- **Hash → imagem**: cole qualquer blurhash, ajuste largura, altura e punch e veja o placeholder decodificado. O hash de exemplo já é decodificado ao abrir a página.
+- **Imagem → hash + fade ao carregar (simulado)**: escolha um PNG/JPEG/GIF e os componentes X/Y. O resultado mostra o hash gerado, o tempo do `Encode` e a simulação de carregamento com **a própria imagem enviada**: o placeholder (o hash decodificado por `/img`) aparece na hora e a sua imagem (servida por `/real` depois de um atraso simulado no servidor) entra por cima com `opacity: 0 → 1` numa transição CSS de 0,8 s. Dá para trocar o atraso (0,6 s / 1,5 s / 3 s) e reiniciar o fade quantas vezes quiser.
+- **Hash → imagem**: o hash de exemplo já é decodificado ao abrir a página; cole qualquer blurhash, ajuste largura, altura e punch e veja o placeholder decodificado.
 - Botões “copiar” e “decodificar este hash →” para levar o hash gerado direto ao decodificador.
-- **Fade ao carregar (simulado)**: 3 imagens procedurais (pôr do sol, oceano, cidade à noite) em que o placeholder do blurhash aparece primeiro e a imagem “real” (640×400) chega depois de um atraso simulado no servidor (0,6 s / 1,5 s / 3 s) e entra com `opacity: 0 → 1` numa transição CSS de 0,8 s — o padrão clássico de blurhash placeholder. Dá para reiniciar a simulação e trocar o atraso pelo seletor (htmx refaz o fragmento com um nonce novo para furar o cache).
 
-Tudo é renderizado no servidor com a biblioteca (`Encode` / `DecodePunch`); o htmx (CDN) só dispara `hx-post` / `hx-get` e troca fragmentos HTML. Não há build de frontend.
+Tudo é renderizado no servidor com a biblioteca (`Encode` / `DecodePunch`); o htmx (CDN) só dispara `hx-post` / `hx-get` e troca fragmentos HTML. Não há build de frontend nem imagens de exemplo: o fade usa a imagem que você enviou.
 
 ## Rodar
 
@@ -19,18 +18,25 @@ go run ./examples/web -addr :9000
 
 O binário não tem dependências além da stdlib (CGO desligado funciona: `CGO_ENABLED=0 go build ./examples/web`).
 
+## Como o fade funciona
+
+1. `POST /encode` recebe a imagem, gera o hash e guarda a imagem enviada em memória (redimensionada para no máximo 1280 px de largura, JPEG q=85) sob um id aleatório. O servidor mantém os **últimos 16 envios**; os mais antigos são descartados.
+2. O fragmento devolvido tem o placeholder (`<img class="ph" src="/img?hash=…&w=…&h=…">`) e a imagem real (`<img class="real" src="/real?id=…&delay=1500&v=…">`) empilhados; a real começa com `opacity: 0` e ganha `.loaded` no `onload` (transição CSS de 0,8 s).
+3. `GET /real` espera o `delay` (0..10000 ms, cancelável se o cliente desconectar) antes de responder a imagem — é o “carregamento lento” simulado.
+4. Trocar o atraso ou clicar em “reiniciar fade” faz `GET /fade?id=…&delay=…`, que devolve o fragmento com um **nonce novo** e `Cache-Control: no-store` no `/real`, forçando o browser a recarregar a imagem e repetir o fade.
+
 ## Rotas
 
 | Rota | Entrada | Saída |
 |---|---|---|
 | `GET /` | — | página HTML com os dois formulários |
-| `POST /encode` | multipart: `image` (arquivo), `x`, `y`; ou `?sample=1` para usar a imagem procedural | fragmento HTML com hash, miniaturas e tempo |
+| `POST /encode` | multipart: `image` (arquivo), `x`, `y` | fragmento HTML com hash, área de fade (placeholder + imagem real + controles) e tempos |
+| `GET /fade` | query: `id`, `delay` em ms (0..10000, padrão 1500) | fragmento HTML da área de fade (seletor de atraso, botão reiniciar, tile); erro amigável se o `id` expirou |
+| `GET /real` | query: `id`, `delay` em ms, `v` (nonce) | JPEG da imagem enviada, após o atraso (404 para id desconhecido; `Cache-Control: no-store`) |
 | `POST /decode` | form: `hash`, `w`, `h`, `punch` | fragmento HTML com a imagem `<img src="/img?...">` |
 | `GET /img` | query: `hash`, `w`, `h`, `punch` | PNG decodificado (400 para hash inválido) |
-| `GET /fade` | query: `delay` em ms (0..10000, padrão 1500) | fragmento HTML com os 3 tiles da simulação de fade (placeholder + imagem real + status) |
-| `GET /real` | query: `name` (`sunset`, `ocean`, `city`), `w`, `h`, `delay` | PNG “real” servido após `delay` ms (atraso artificial, `Cache-Control: no-store`; 404 para nome desconhecido) |
 
-Limites: upload até 24 MB; `w`/`h` limitados a 8..1024; `punch` a 0..5 (inválido → 1); componentes X/Y a 1..9.
+Limites: upload até 24 MB; `w`/`h` do decode limitados a 8..1024; `punch` a 0..5 (inválido → 1); componentes X/Y a 1..9; atraso máximo 10 s.
 
 ## Testes
 
@@ -38,4 +44,4 @@ Limites: upload até 24 MB; `w`/`h` limitados a 8..1024; `punch` a 0..5 (inváli
 go test ./examples/web
 ```
 
-Cobrem a página inicial, encode por upload e por exemplo (comparando com `blurhash.Encode` direto), limites de componentes, erros amigáveis, decode com clamp de dimensões/punch, `/img` pixel-a-pixel contra `blurhash.Decode`, respostas 400, o redimensionamento da miniatura, o fragmento de fade (3 tiles, hashes válidos com `/img` 64×40 carregando, nonce novo a cada render, clamp/formatação do atraso) e `/real` (PNG 640×400, resize, clamp de dimensões, atraso aplicado de fato, 404 para nome inválido).
+Cobrem a página inicial (sem botão de exemplo), encode por upload (hash igual ao `blurhash.Encode` direto, placeholder `/img` decodificando de verdade, `aspect-ratio`/tamanhos do preview, área de fade presente), clamp de componentes, erros amigáveis, `/fade` (tile com placeholder + real, nonce novo a cada render, clamp/formatação do atraso, opção selecionada, id expirado), `/real` (JPEG 1280×800 para upload 1600×1000, tamanho original para upload pequeno, atraso realmente aplicado, 404, `no-store`), o store em memória (eviction dos 16), decode com clamp de dimensões/punch, `/img` pixel-a-pixel contra `blurhash.Decode`, respostas 400 e o redimensionamento (`resizeToWidth`).

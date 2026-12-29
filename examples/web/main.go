@@ -1,20 +1,22 @@
 // Command web is a small proof of concept (Go + htmx) for the blurhash
-// package: upload an image to get its blurhash, or paste a blurhash to see it
-// decoded. All encoding/decoding happens on the server with the library; htmx
-// only swaps HTML fragments.
+// package: upload an image to get its blurhash, watch the blurhash placeholder
+// fade into the uploaded image (with a simulated network delay), or paste a
+// blurhash to see it decoded. All encoding/decoding happens on the server with
+// the library; htmx only swaps HTML fragments.
 package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"embed"
-	"encoding/base64"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"html/template"
 	"image"
 	"image/color"
 	_ "image/gif"
-	_ "image/jpeg"
+	"image/jpeg"
 	"image/png"
 	"log"
 	"math"
@@ -22,6 +24,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	bh "github.com/nicolasmmb/blurhash"
@@ -31,17 +34,91 @@ import (
 var assets embed.FS
 
 const (
-	maxUploadBytes = 24 << 20 // 24 MB
-	maxDim         = 1024
-	minDim         = 8
-	previewWidth   = 360
+	maxUploadBytes  = 24 << 20 // 24 MB
+	maxDim          = 1024
+	minDim          = 8
+	previewWidth    = 360  // width of the blurhash placeholder preview
+	realMaxWidth    = 1280 // the uploaded image is stored resized to at most this width
+	maxStoredImages = 16   // how many uploads the in-memory store keeps
+	defaultDelayMs  = 1500
+	maxDelayMs      = 10000
 )
 
 var tmpl = template.Must(template.ParseFS(assets, "index.html"))
 
-type server struct{}
+// ---------- in-memory store for uploaded images (used by the fade demo) ----------
 
-func newServer() *server { return &server{} }
+type storedImage struct {
+	hash     string
+	previewW int
+	previewH int
+	realJPEG []byte
+	realW    int
+	realH    int
+}
+
+// imageStore keeps the last maxStoredImages uploads in memory, keyed by a
+// random id, so /real can serve the "real" (non-blurred) image after the
+// simulated delay. Uploads are kept as resized JPEG bytes; anything older
+// than the last maxStoredImages uploads is evicted.
+type imageStore struct {
+	mu    sync.Mutex
+	items map[string]storedImage
+	order []string
+}
+
+func newImageStore() *imageStore {
+	return &imageStore{items: make(map[string]storedImage)}
+}
+
+func newID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func (s *imageStore) put(it storedImage) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := newID()
+	for {
+		if _, exists := s.items[id]; !exists {
+			break
+		}
+		id = newID()
+	}
+	s.items[id] = it
+	s.order = append(s.order, id)
+	for len(s.order) > maxStoredImages {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		delete(s.items, oldest)
+	}
+	return id
+}
+
+func (s *imageStore) get(id string) (storedImage, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	it, ok := s.items[id]
+	return it, ok
+}
+
+func (s *imageStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.items)
+}
+
+// ---------- server ----------
+
+type server struct {
+	store *imageStore
+}
+
+func newServer() *server { return &server{store: newImageStore()} }
 
 func (s *server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -58,6 +135,18 @@ type pageData struct {
 	Seq []int
 }
 
+// fadeData is everything the "fade on load" fragment needs.
+type fadeData struct {
+	ID             string
+	Delay          int
+	DelayStr       string
+	PreviewW       int
+	PreviewH       int
+	PlaceholderURL string // blurhash placeholder (decoded by /img)
+	RealURL        string // uploaded image, delivered after Delay ms
+	RealLink       string // same image without delay (opens in a new tab)
+}
+
 type encodeResult struct {
 	Err        string
 	Hash       string
@@ -65,9 +154,7 @@ type encodeResult struct {
 	Len        int
 	Elapsed    string
 	SrcW, SrcH int
-	Source     template.URL // data URI of the thumbnail
-	PreviewW   int
-	PreviewH   int
+	Fade       fadeData
 }
 
 type decodeResult struct {
@@ -79,19 +166,19 @@ type decodeResult struct {
 	Elapsed  string
 }
 
-type fadeItem struct {
-	Name           string
-	Label          string
-	Hash           string
-	X, Y           int
-	PlaceholderURL string
-	RealURL        string
-}
+func newNonce() string { return strconv.FormatInt(time.Now().UnixNano(), 36) }
 
-type fadePage struct {
-	Delay    int
-	DelayStr string
-	Items    []fadeItem
+func makeFade(id string, it storedImage, delay int, nonce string) fadeData {
+	return fadeData{
+		ID:             id,
+		Delay:          delay,
+		DelayStr:       formatDelay(delay),
+		PreviewW:       it.previewW,
+		PreviewH:       it.previewH,
+		PlaceholderURL: fmt.Sprintf("/img?hash=%s&w=%d&h=%d&punch=1", url.QueryEscape(it.hash), it.previewW, it.previewH),
+		RealURL:        fmt.Sprintf("/real?id=%s&delay=%d&v=%s", id, delay, nonce),
+		RealLink:       fmt.Sprintf("/real?id=%s&delay=0", id),
+	}
 }
 
 func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -121,21 +208,16 @@ func (s *server) handleEncode(w http.ResponseWriter, r *http.Request) {
 	res.X = clampInt(atoiDefault(r.FormValue("x"), 4), bh.MinComponents, bh.MaxComponents)
 	res.Y = clampInt(atoiDefault(r.FormValue("y"), 3), bh.MinComponents, bh.MaxComponents)
 
-	var img image.Image
-	if r.URL.Query().Get("sample") == "1" {
-		img = sampleImage()
-	} else {
-		file, _, err := r.FormFile("image")
-		if err != nil {
-			fail(fmt.Errorf("escolha uma imagem (PNG, JPEG ou GIF) ou use a imagem de exemplo"))
-			return
-		}
-		defer file.Close()
-		img, _, err = image.Decode(file)
-		if err != nil {
-			fail(fmt.Errorf("formato de imagem não reconhecido: %v", err))
-			return
-		}
+	file, _, err := r.FormFile("image")
+	if err != nil {
+		fail(fmt.Errorf("escolha uma imagem (PNG, JPEG ou GIF) para gerar o hash"))
+		return
+	}
+	defer file.Close()
+	img, _, err := image.Decode(file)
+	if err != nil {
+		fail(fmt.Errorf("formato de imagem não reconhecido: %v", err))
+		return
 	}
 
 	b := img.Bounds()
@@ -148,19 +230,70 @@ func (s *server) handleEncode(w http.ResponseWriter, r *http.Request) {
 		fail(err)
 		return
 	}
-	res.Hash = hash
-	res.Len = len(hash)
-	res.Elapsed = formatDuration(elapsed)
 
-	thumb := resizeToWidth(img, previewWidth)
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, thumb); err != nil {
+	// The uploaded picture is stored server-side (resized to at most
+	// realMaxWidth px wide, JPEG) so /real can deliver it after the simulated
+	// delay whenever the fade is (re)played.
+	real := resizeToWidth(img, realMaxWidth)
+	var jpg bytes.Buffer
+	if err := jpeg.Encode(&jpg, real, &jpeg.Options{Quality: 85}); err != nil {
 		fail(err)
 		return
 	}
-	res.Source = template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()))
-	res.PreviewW, res.PreviewH = thumb.Bounds().Dx(), thumb.Bounds().Dy()
+	thumb := resizeToWidth(real, previewWidth)
+	it := storedImage{
+		hash:     hash,
+		previewW: thumb.Bounds().Dx(),
+		previewH: thumb.Bounds().Dy(),
+		realJPEG: jpg.Bytes(),
+		realW:    real.Bounds().Dx(),
+		realH:    real.Bounds().Dy(),
+	}
+	id := s.store.put(it)
+
+	res.Hash = hash
+	res.Len = len(hash)
+	res.Elapsed = formatDuration(elapsed)
+	res.Fade = makeFade(id, it, defaultDelayMs, newNonce())
 	s.renderEncode(w, res)
+}
+
+// handleFade re-renders the "fade on load" area for a stored upload with a new
+// nonce (so the browser really reloads the image) and the requested delay.
+func (s *server) handleFade(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	delay := clampInt(atoiDefault(q.Get("delay"), defaultDelayMs), 0, maxDelayMs)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	it, ok := s.store.get(q.Get("id"))
+	if !ok {
+		_, _ = fmt.Fprint(w, `<div class="alert err">imagem expirada (o servidor guarda só os últimos 16 envios) — envie a imagem de novo.</div>`)
+		return
+	}
+	_ = tmpl.ExecuteTemplate(w, "fade_area", makeFade(q.Get("id"), it, delay, newNonce()))
+}
+
+// handleReal serves the uploaded image after an artificial server-side delay,
+// simulating a slow network so the blurhash placeholder is visible first.
+func (s *server) handleReal(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	it, ok := s.store.get(q.Get("id"))
+	if !ok {
+		http.Error(w, "unknown or expired image id", http.StatusNotFound)
+		return
+	}
+	delay := clampInt(atoiDefault(q.Get("delay"), 0), 0, maxDelayMs)
+	if delay > 0 {
+		timer := time.NewTimer(time.Duration(delay) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(it.realJPEG)
 }
 
 func (s *server) handleDecode(w http.ResponseWriter, r *http.Request) {
@@ -207,226 +340,7 @@ func (s *server) handleImg(w http.ResponseWriter, r *http.Request) {
 	_ = png.Encode(w, img)
 }
 
-// demo is one of the procedural pictures used by the fade simulation.
-type demo struct {
-	name  string
-	label string
-	x, y  int // components for the placeholder hash
-	draw  func() image.Image
-}
-
-var demos = []demo{
-	{"sunset", "Pôr do sol", 4, 3, sampleImage},
-	{"ocean", "Oceano", 3, 3, oceanImage},
-	{"city", "Cidade à noite", 5, 4, cityImage},
-}
-
-func findDemo(name string) (demo, bool) {
-	for _, d := range demos {
-		if d.name == name {
-			return d, true
-		}
-	}
-	return demo{}, false
-}
-
-// handleFade renders the simulated "blurhash placeholder -> real image" tiles.
-func (s *server) handleFade(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	delay := clampInt(atoiDefault(q.Get("delay"), 1500), 0, 10000)
-	nonce := strconv.FormatInt(time.Now().UnixNano(), 36)
-
-	page := fadePage{Delay: delay, DelayStr: formatDelay(delay)}
-	for _, d := range demos {
-		hash, err := bh.Encode(d.draw(), d.x, d.y)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		page.Items = append(page.Items, fadeItem{
-			Name:  d.name,
-			Label: d.label,
-			Hash:  hash,
-			X:     d.x,
-			Y:     d.y,
-			// 64x40 keeps the 16:10 aspect of the 640x400 demo images.
-			PlaceholderURL: "/img?hash=" + url.QueryEscape(hash) + "&w=64&h=40&punch=1",
-			RealURL:        fmt.Sprintf("/real?name=%s&w=640&h=400&delay=%d&v=%s", d.name, delay, nonce),
-		})
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = tmpl.ExecuteTemplate(w, "fade", page)
-}
-
-// handleReal serves the "real" picture after an artificial server-side delay,
-// simulating a slow network so the blurhash placeholder is visible first.
-func (s *server) handleReal(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	d, ok := findDemo(q.Get("name"))
-	if !ok {
-		http.Error(w, "unknown demo image", http.StatusNotFound)
-		return
-	}
-	width := clampInt(atoiDefault(q.Get("w"), 640), minDim, maxDim)
-	height := clampInt(atoiDefault(q.Get("h"), 400), minDim, maxDim)
-	delay := clampInt(atoiDefault(q.Get("delay"), 1500), 0, 10000)
-
-	if delay > 0 {
-		timer := time.NewTimer(time.Duration(delay) * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-r.Context().Done():
-			return
-		}
-	}
-
-	img := d.draw()
-	if b := img.Bounds(); b.Dx() != width || b.Dy() != height {
-		img = resizeTo(img, width, height)
-	}
-	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "no-store")
-	_ = png.Encode(w, img)
-}
-
-func formatDelay(ms int) string {
-	if ms >= 1000 {
-		return fmt.Sprintf("%.1f s", float64(ms)/1000)
-	}
-	return fmt.Sprintf("%d ms", ms)
-}
-
-// resizeTo scales img to exactly w x h with a box filter.
-func resizeTo(img image.Image, w, h int) *image.NRGBA {
-	b := img.Bounds()
-	sw, sh := b.Dx(), b.Dy()
-	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		y0, y1 := y*sh/h, (y+1)*sh/h
-		if y1 <= y0 {
-			y1 = y0 + 1
-		}
-		for x := 0; x < w; x++ {
-			x0, x1 := x*sw/w, (x+1)*sw/w
-			if x1 <= x0 {
-				x1 = x0 + 1
-			}
-			var sr, sg, sb, sa uint64
-			for sy := y0; sy < y1; sy++ {
-				for sx := x0; sx < x1; sx++ {
-					r, g, bl, a := img.At(b.Min.X+sx, b.Min.Y+sy).RGBA()
-					sr += uint64(r)
-					sg += uint64(g)
-					sb += uint64(bl)
-					sa += uint64(a)
-				}
-			}
-			n := uint64((x1 - x0) * (y1 - y0))
-			dst.Set(x, y, color.RGBA64{
-				R: uint16(sr / n), G: uint16(sg / n), B: uint16(sb / n), A: uint16(sa / n),
-			})
-		}
-	}
-	return dst
-}
-
-/* ---------- procedural demo images (640x400) ---------- */
-
-func hash01(n int) float64 {
-	v := uint32(n)*2654435761 + 0x9e3779b9
-	v ^= v >> 15
-	v *= 2246822519
-	v ^= v >> 13
-	return float64(v&0xffff) / 65535
-}
-
-func rgba8(r, g, b float64) color.NRGBA {
-	return color.NRGBA{
-		R: uint8(clamp01(r)*255 + 0.5),
-		G: uint8(clamp01(g)*255 + 0.5),
-		B: uint8(clamp01(b)*255 + 0.5),
-		A: 255,
-	}
-}
-
-// oceanImage draws a bright sky with a few clouds over a turquoise sea.
-func oceanImage() image.Image {
-	const w, h = 640, 400
-	const horizon = 0.44
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	clouds := [][3]float64{{0.24, 0.17, 0.15}, {0.62, 0.11, 0.19}, {0.83, 0.25, 0.11}}
-	for y := 0; y < h; y++ {
-		fy := float64(y) / float64(h)
-		for x := 0; x < w; x++ {
-			fx := float64(x) / float64(w)
-			var r, g, b float64
-			if fy < horizon {
-				t := fy / horizon
-				r, g, b = lerp(0.26, 0.86, t), lerp(0.55, 0.94, t), lerp(0.92, 1.0, t)
-				for _, c := range clouds {
-					dx := (fx - c[0]) / c[2]
-					dy := (fy - c[1]) / (c[2] * 0.34)
-					if d := dx*dx + dy*dy; d < 1 {
-						k := (1 - d) * 0.8
-						r, g, b = lerp(r, 1, k), lerp(g, 1, k), lerp(b, 1, k)
-					}
-				}
-			} else {
-				t := clamp01((fy - horizon) / (1 - horizon))
-				r, g, b = lerp(0.08, 0.01, t), lerp(0.62, 0.17, t), lerp(0.74, 0.40, t)
-				wave := math.Sin(fx*26+fy*34+math.Sin(fx*9)*2.0)*0.5 + 0.5
-				k := (wave - 0.5) * 0.18 * (1 - t*0.6)
-				r, g, b = r+k*0.8, g+k, b+k
-			}
-			img.SetNRGBA(x, y, rgba8(r, g, b))
-		}
-	}
-	return img
-}
-
-// cityImage draws a night skyline with lit windows.
-func cityImage() image.Image {
-	const w, h = 640, 400
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	// night sky: deep indigo at the top to violet near the roofs
-	for y := 0; y < h; y++ {
-		t := float64(y) / float64(h)
-		sky := rgba8(lerp(0.03, 0.20, t), lerp(0.04, 0.10, t), lerp(0.16, 0.34, t))
-		for x := 0; x < w; x++ {
-			img.SetNRGBA(x, y, sky)
-		}
-	}
-	// stars
-	for i := 0; i < 160; i++ {
-		x := int(hash01(i*2+1) * (w - 1))
-		y := int(hash01(i*2+2) * h * 0.5)
-		b := 0.55 + 0.45*hash01(i*3)
-		img.SetNRGBA(x, y, rgba8(b, b, b*1.05))
-	}
-	// buildings with windows
-	seed := 7
-	for x := 0; x < w; {
-		bw := 44 + int(hash01(seed)*42)
-		bh := 130 + int(hash01(seed+1)*180)
-		top := h - bh
-		body := rgba8(0.05+0.03*hash01(seed+2), 0.06, 0.14+0.04*hash01(seed+3))
-		for yy := top; yy < h; yy++ {
-			for xx := x; xx < x+bw && xx < w; xx++ {
-				c := body
-				wx, wy := (xx-x-4)%10, (yy-top-6)%12
-				if wx >= 0 && wx < 5 && wy >= 0 && wy < 6 && hash01(seed*131+xx*7+yy*13) > 0.45 {
-					warm := hash01(seed*17 + xx*3 + yy*5)
-					c = rgba8(1.0, 0.70+0.25*warm, 0.35+0.25*warm)
-				}
-				img.SetNRGBA(xx, yy, c)
-			}
-		}
-		x += bw + 3
-		seed += 5
-	}
-	return img
-}
+/* ---------- helpers ---------- */
 
 func atoiDefault(s string, def int) int {
 	n, err := strconv.Atoi(strings.TrimSpace(s))
@@ -464,7 +378,15 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%.2f ms", float64(d)/float64(time.Millisecond))
 }
 
-// resizeToWidth returns a box-filtered copy of img no wider than maxW.
+func formatDelay(ms int) string {
+	if ms >= 1000 {
+		return fmt.Sprintf("%.1f s", float64(ms)/1000)
+	}
+	return fmt.Sprintf("%d ms", ms)
+}
+
+// resizeToWidth returns a box-filtered copy of img no wider than maxW, keeping
+// the aspect ratio.
 func resizeToWidth(img image.Image, maxW int) *image.NRGBA {
 	b := img.Bounds()
 	sw, sh := b.Dx(), b.Dy()
@@ -504,61 +426,6 @@ func resizeToWidth(img image.Image, maxW int) *image.NRGBA {
 		}
 	}
 	return dst
-}
-
-func lerp(a, b, t float64) float64 { return a + (b-a)*t }
-
-func clamp01(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
-}
-
-// sampleImage draws a procedural sunset so the demo works without an upload.
-func sampleImage() image.Image {
-	const w, h = 640, 400
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		fy := float64(y) / float64(h)
-		for x := 0; x < w; x++ {
-			fx := float64(x) / float64(w)
-			var r, g, b float64
-			if fy < 0.62 {
-				t := clamp01(fy / 0.62)
-				r = lerp(0.08, 0.98, t*t)
-				g = lerp(0.10, 0.46, t*t)
-				b = lerp(0.34, 0.22, t)
-				// sol
-				dx := (fx - 0.67) * 1.9
-				dy := (fy - 0.43) * 1.15
-				if d := math.Sqrt(dx*dx + dy*dy); d < 0.16 {
-					k := clamp01((0.16 - d) / 0.05)
-					r, g, b = lerp(r, 1.0, k), lerp(g, 0.88, k), lerp(b, 0.52, k)
-				}
-			} else {
-				t := clamp01((fy - 0.62) / 0.38)
-				r, g, b = lerp(0.17, 0.02, t), lerp(0.12, 0.05, t), lerp(0.20, 0.09, t)
-				// reflexo do sol na água
-				if ww := 0.20 * (1 - t) * (1 - t); ww > 0.005 {
-					if d := math.Abs(fx-0.67) / ww; d < 1 {
-						k := (1 - d) * (1 - t) * 0.9
-						r, g, b = lerp(r, 1.0, k), lerp(g, 0.72, k), lerp(b, 0.38, k)
-					}
-				}
-			}
-			img.SetNRGBA(x, y, color.NRGBA{
-				R: uint8(clamp01(r)*255 + 0.5),
-				G: uint8(clamp01(g)*255 + 0.5),
-				B: uint8(clamp01(b)*255 + 0.5),
-				A: 255,
-			})
-		}
-	}
-	return img
 }
 
 func main() {

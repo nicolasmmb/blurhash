@@ -95,14 +95,14 @@ func (d *Decoder) DecodeInto(dst draw.Image, hash string, punch float64) error
 
 ## Exemplo web (htmx)
 
-`examples/web` é uma POC em Go + htmx (sem build de frontend): escolha uma imagem (ou use a imagem de exemplo) para ver o hash gerado e já decodificado lado a lado, ou cole um hash qualquer para decodificá-lo com largura, altura e punch.
+`examples/web` é uma POC em Go + htmx (sem build de frontend): envie uma imagem e veja o hash gerado junto com a **simulação de fade ao carregar usando a própria imagem enviada** — o placeholder do blurhash aparece na hora e a sua imagem chega depois de um atraso simulado no servidor, entrando com `opacity: 0 → 1` em 0,8 s (atraso configurável em 0,6 / 1,5 / 3 s e botão para reiniciar o fade). Há também o painel para colar qualquer hash e decodificá-lo com largura, altura e punch.
 
 ```sh
 go run ./examples/web          # http://127.0.0.1:8787
 go run ./examples/web -addr :9000
 ```
 
-O htmx (via CDN) só faz `hx-post`/`hx-get` e troca fragmentos HTML; `Encode`/`DecodePunch` rodam no servidor com esta lib. Tem também o painel **“Fade ao carregar (simulado)”**: o placeholder do blurhash aparece na hora e a imagem “real” chega depois de um atraso simulado no servidor, entrando com `opacity` + transição CSS (o padrão de blurhash placeholder, com 3 imagens procedurais e atraso configurável). Rotas: `GET /`, `POST /encode` (multipart `image`, `x`, `y` ou `?sample=1`), `POST /decode` (`hash`, `w`, `h`, `punch`), `GET /img?hash=…&w=…&h=…&punch=…` (PNG), `GET /fade` (fragmento da simulação), `GET /real?name=…&w=…&h=…&delay=…` (imagem “real” atrasada). Detalhes em [`examples/web/README.md`](examples/web/README.md).
+O htmx (via CDN) só faz `hx-post`/`hx-get` e troca fragmentos HTML; `Encode`/`DecodePunch` rodam no servidor com esta lib. A imagem enviada fica em memória (últimos 16 envios, JPEG ≤1280 px) e é servida por `GET /real?id=…&delay=…` após o atraso; `GET /fade?id=…&delay=…` re-renderiza a área de fade com um nonce novo. Demais rotas: `GET /`, `POST /encode` (multipart `image`, `x`, `y`), `POST /decode` (`hash`, `w`, `h`, `punch`), `GET /img?hash=…&w=…&h=…&punch=…` (PNG). Detalhes em [`examples/web/README.md`](examples/web/README.md).
 
 ## Performance
 
@@ -270,7 +270,7 @@ Benchmarks no Alpine arm64 (container, 10 vCPUs; o paralelismo rende um pouco me
 | `scripts/test-alpine.sh` | suíte em Alpine + validação AVX2 sob QEMU + benchmarks opcionais |
 | `.github/workflows/ci.yml` | CI: testes (amd64 SIMD+race, amd64 scalar, arm64 Linux, macOS arm64) e benchmarks com artefatos |
 | `benchmarks/` | saída bruta de `go test -bench` dos runners da última run e `SUMMARY.md` consolidado |
-| `examples/web/` | POC web em Go + htmx: gera o hash de uma imagem e decodifica hashes |
+| `examples/web/` | POC web em Go + htmx: gera o hash, simula o fade do placeholder para a imagem enviada e decodifica hashes |
 
 ## Limitações / notas
 

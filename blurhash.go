@@ -9,7 +9,10 @@
 //
 // The implementation is written in pure Go (no CGO) and is tuned for speed:
 // the 2D DCT is evaluated as two separable 1D transforms using float32 lookup
-// tables, per-worker buffers and multi-core row parallelism. Reusable
+// tables, per-worker buffers and multi-core row parallelism. On amd64 builds
+// with GOEXPERIMENT=simd the row kernels use the experimental simd/archsimd
+// package (AVX2+FMA); every other platform (including arm64, which archsimd
+// does not support yet) uses the portable scalar kernels. Reusable
 // [Encoder] / [Decoder] values avoid re-allocating buffers between calls.
 package blurhash
 

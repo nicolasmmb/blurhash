@@ -18,6 +18,7 @@ type Decoder struct {
 	Workers int
 
 	cosX, cosY []float32
+	rowBufs    []rowBuf
 	colors     [MaxComponents * MaxComponents][3]float32
 }
 
@@ -150,18 +151,19 @@ func (d *Decoder) render(target *rgbaTarget, nx, ny int) {
 	d.cosX = growF32(d.cosX, w*nx)
 	d.cosY = growF32(d.cosY, h*ny)
 
-	// cosX is stored transposed (x-major) so the inner loop over components
-	// reads contiguous memory for each pixel.
+	// cosX is stored i-major (cosX[i*w+x]) so the vector kernel reads
+	// consecutive pixels contiguously for each component.
 	for i := 0; i < nx; i++ {
+		cx := d.cosX[i*w : i*w+w : i*w+w]
 		if i == 0 {
-			for x := 0; x < w; x++ {
-				d.cosX[x*nx] = 1
+			for x := range cx {
+				cx[x] = 1
 			}
 			continue
 		}
 		step := math.Pi * float64(i) / float64(w)
-		for x := 0; x < w; x++ {
-			d.cosX[x*nx+i] = float32(math.Cos(step * float64(x)))
+		for x := range cx {
+			cx[x] = float32(math.Cos(step * float64(x)))
 		}
 	}
 	// cosY is stored y-major as well.
@@ -180,10 +182,20 @@ func (d *Decoder) render(target *rgbaTarget, nx, ny int) {
 
 	lut := srgbLUT()
 	workers := workerCount(d.Workers, w, h)
+	if cap(d.rowBufs) < workers {
+		d.rowBufs = make([]rowBuf, workers)
+	}
+	d.rowBufs = d.rowBufs[:workers]
+	for k := 0; k < workers; k++ {
+		rb := &d.rowBufs[k]
+		rb.r = growF32(rb.r, w)
+		rb.g = growF32(rb.g, w)
+		rb.b = growF32(rb.b, w)
+	}
 	if workers == 1 {
 		job := decodeJob{
 			dst: target, cosX: d.cosX, cosY: d.cosY, colors: d.colors[:n],
-			nx: nx, ny: ny, w: w, h: h, y0: 0, y1: h, lut: lut,
+			nx: nx, ny: ny, w: w, h: h, y0: 0, y1: h, lut: lut, row: d.rowBufs[0],
 		}
 		job.run()
 		return
@@ -200,14 +212,14 @@ func (d *Decoder) render(target *rgbaTarget, nx, ny int) {
 			break
 		}
 		wg.Add(1)
-		go func(y0, y1 int) {
+		go func(k, y0, y1 int) {
 			defer wg.Done()
 			job := decodeJob{
 				dst: target, cosX: d.cosX, cosY: d.cosY, colors: d.colors[:n],
-				nx: nx, ny: ny, w: w, h: h, y0: y0, y1: y1, lut: lut,
+				nx: nx, ny: ny, w: w, h: h, y0: y0, y1: y1, lut: lut, row: d.rowBufs[k],
 			}
 			job.run()
-		}(y0, y1)
+		}(k, y0, y1)
 	}
 	wg.Wait()
 }
@@ -220,6 +232,7 @@ type decodeJob struct {
 	w, h       int
 	y0, y1     int
 	lut        *[srgbLUTSize]uint8
+	row        rowBuf
 }
 
 func (j *decodeJob) run() {
@@ -249,33 +262,20 @@ func (j *decodeJob) run() {
 			}
 		}
 
-		// Evaluate the X basis per pixel: O(nx) per pixel. The component loop
-		// is unrolled 2x so each channel has two independent FMA chains, which
-		// hides FMA latency inside the reduction.
+		// Accumulate the X basis into row buffers (simd/archsimd on amd64 with
+		// GOEXPERIMENT=simd, scalar elsewhere), then convert to 8-bit sRGB.
+		dr, dg, db := j.row.r[:w], j.row.g[:w], j.row.b[:w]
+		clear(dr)
+		clear(dg)
+		clear(db)
+		decodeRow(cosX, rr, rg, rb, dr, dg, db, nx, w)
+
 		off := base + y*stride
-		for x := 0; x < w; x++ {
-			cx := cosX[x*nx : x*nx+nx : x*nx+nx]
-			var r0, r1, g0, g1, b0, b1 float32
-			i := 0
-			for ; i+1 < nx; i += 2 {
-				c0, c1 := cx[i], cx[i+1]
-				r0 += c0 * rr[i]
-				g0 += c0 * rg[i]
-				b0 += c0 * rb[i]
-				r1 += c1 * rr[i+1]
-				g1 += c1 * rg[i+1]
-				b1 += c1 * rb[i+1]
-			}
-			if i < nx {
-				c := cx[i]
-				r0 += c * rr[i]
-				g0 += c * rg[i]
-				b0 += c * rb[i]
-			}
+		for x, r := range dr {
 			p := pix[off+x*4 : off+x*4+4 : off+x*4+4]
-			p[0] = srgbByte(lut, r0+r1)
-			p[1] = srgbByte(lut, g0+g1)
-			p[2] = srgbByte(lut, b0+b1)
+			p[0] = srgbByte(lut, r)
+			p[1] = srgbByte(lut, dg[x])
+			p[2] = srgbByte(lut, db[x])
 			p[3] = 255
 		}
 	}

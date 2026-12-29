@@ -84,6 +84,17 @@
   .pill { font-family: var(--mono); font-size: 12px; color: var(--accent2); border: 1px solid var(--line); border-radius: 999px; padding: 3px 9px; }
   .htmx-indicator { opacity: 0; transition: opacity .15s; color: var(--muted); font-size: 12.5px; margin-left: 8px; }
   .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; }
+  .card.wide { grid-column: 1 / -1; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 4px; }
+  .loadtile { margin: 0; background: #0c0f16; border: 1px solid var(--line); border-radius: 11px; padding: 8px; }
+  .imgbox { position: relative; aspect-ratio: 16 / 10; border-radius: 8px; overflow: hidden; background: #0c0f16; }
+  .imgbox img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .imgbox .ph { filter: blur(1px) saturate(1.15); transform: scale(1.04); }
+  .imgbox .real { opacity: 0; transition: opacity .8s ease; }
+  .imgbox .real.loaded { opacity: 1; }
+  .loadtile figcaption { margin-top: 7px; text-align: left; color: var(--text); font-size: 12.5px; }
+  .loadtile .status { color: var(--muted); }
+  .loadtile .status.ok { color: var(--accent2); }
   footer { max-width: 1080px; margin: 0 auto; padding: 0 24px 36px; color: var(--muted); font-size: 12.5px; }
   code.inline { font-family: var(--mono); color: #c9f5e9; }
   @media (max-width: 520px) { .pair { grid-template-columns: 1fr; } }
@@ -150,6 +161,28 @@
       <p class="meta">Decodificando o hash de exemplo…</p>
     </div>
   </section>
+
+  <section class="card wide">
+    <h2><b>3.</b> Fade ao carregar <span class="pill">simulado</span></h2>
+    <form id="fade-form" hx-get="/fade" hx-target="#fade-demo" hx-swap="innerHTML"
+          hx-trigger="change, submit" hx-indicator="#fade-spin">
+      <div class="row">
+        <label>Atraso simulado da imagem “real”
+          <select name="delay">
+            <option value="600">0,6 s</option>
+            <option value="1500" selected>1,5 s</option>
+            <option value="3000">3 s</option>
+          </select>
+        </label>
+        <button type="submit" class="ghost">reiniciar simulação</button>
+        <span id="fade-spin" class="htmx-indicator">recarregando…</span>
+      </div>
+    </form>
+    <div id="fade-demo" class="result" hx-get="/fade" hx-trigger="load"
+         hx-include="#fade-form" hx-swap="innerHTML">
+      <p class="meta">Carregando a simulação…</p>
+    </div>
+  </section>
 </main>
 
 <footer>
@@ -162,6 +195,19 @@
   function copyHash() {
     var text = document.getElementById('hash-text').textContent;
     if (navigator.clipboard) navigator.clipboard.writeText(text);
+  }
+  function fadeIn(img) {
+    img.classList.add('loaded');
+    var tile = img.closest('.loadtile');
+    if (!tile) return;
+    var st = tile.querySelector('.status');
+    if (st) { st.textContent = 'carregada'; st.classList.add('ok'); }
+  }
+  function fadeErr(img) {
+    var tile = img.closest('.loadtile');
+    if (!tile) return;
+    var st = tile.querySelector('.status');
+    if (st) { st.textContent = 'erro ao carregar'; }
   }
   function useHash() {
     document.getElementById('hash-input').value = document.getElementById('hash-text').textContent;
@@ -209,5 +255,24 @@
     <figcaption>clique para abrir o PNG em {{.W}}×{{.H}}</figcaption>
   </figure>
 {{end}}
+{{end}}
+
+
+{{define "fade"}}
+  <div class="tiles">
+  {{range .Items}}
+    <figure class="loadtile" data-name="{{.Name}}">
+      <div class="imgbox">
+        <img class="ph" src="{{.PlaceholderURL}}" alt="">
+        <img class="real" src="{{.RealURL}}" alt="{{.Label}}" onload="fadeIn(this)" onerror="fadeErr(this)">
+      </div>
+      <figcaption><b>{{.Label}}</b> · {{.X}}×{{.Y}} · <code class="inline">{{.Hash}}</code><br>
+        <span class="status">carregando… ({{$.DelayStr}} simulados)</span></figcaption>
+    </figure>
+  {{end}}
+  </div>
+  <p class="meta">Em cada card o placeholder é o blurhash decodificado (<code class="inline">/img</code>, 64×40 esticado);
+  a imagem “real” (<code class="inline">/real</code>, 640×400) só chega depois de {{.DelayStr}} e entra com
+  <code class="inline">opacity: 0 → 1</code> em 0,8 s. Recarregue a simulação para ver o fade de novo.</p>
 {{end}}
 </html>

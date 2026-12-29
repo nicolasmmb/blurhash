@@ -102,7 +102,7 @@ go run ./examples/web          # http://127.0.0.1:8787
 go run ./examples/web -addr :9000
 ```
 
-O htmx (via CDN) só faz `hx-post`/`hx-get` e troca fragmentos HTML; `Encode`/`DecodePunch` rodam no servidor com esta lib. Rotas: `GET /`, `POST /encode` (multipart `image`, `x`, `y` ou `?sample=1`), `POST /decode` (`hash`, `w`, `h`, `punch`), `GET /img?hash=…&w=…&h=…&punch=…` (PNG). Detalhes em [`examples/web/README.md`](examples/web/README.md).
+O htmx (via CDN) só faz `hx-post`/`hx-get` e troca fragmentos HTML; `Encode`/`DecodePunch` rodam no servidor com esta lib. Tem também o painel **“Fade ao carregar (simulado)”**: o placeholder do blurhash aparece na hora e a imagem “real” chega depois de um atraso simulado no servidor, entrando com `opacity` + transição CSS (o padrão de blurhash placeholder, com 3 imagens procedurais e atraso configurável). Rotas: `GET /`, `POST /encode` (multipart `image`, `x`, `y` ou `?sample=1`), `POST /decode` (`hash`, `w`, `h`, `punch`), `GET /img?hash=…&w=…&h=…&punch=…` (PNG), `GET /fade` (fragmento da simulação), `GET /real?name=…&w=…&h=…&delay=…` (imagem “real” atrasada). Detalhes em [`examples/web/README.md`](examples/web/README.md).
 
 ## Performance
 

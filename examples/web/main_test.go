@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	bh "github.com/nicolasmmb/blurhash"
 )
@@ -401,5 +402,204 @@ func TestResizeToWidth(t *testing.T) {
 	small := resizeToWidth(image.NewNRGBA(image.Rect(0, 0, 50, 20)), 200)
 	if b := small.Bounds(); b.Dx() != 50 || b.Dy() != 20 {
 		t.Errorf("small bounds = %v, want 50x20", b)
+	}
+}
+
+func TestFadeFragment(t *testing.T) {
+	ts := newTestServer(t)
+	resp, err := http.Get(ts.URL + "/fade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	html := string(body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+
+	if got := strings.Count(html, `class="loadtile"`); got != len(demos) {
+		t.Errorf("tiles = %d, want %d", got, len(demos))
+	}
+	for _, want := range []string{
+		`class="ph"`,
+		`class="real"`,
+		`onload="fadeIn(this)"`,
+		`onerror="fadeErr(this)"`,
+		"/real?name=sunset&amp;w=640&amp;h=400&amp;delay=1500&amp;v=",
+		"/real?name=ocean&amp;w=640&amp;h=400&amp;delay=1500&amp;v=",
+		"/real?name=city&amp;w=640&amp;h=400&amp;delay=1500&amp;v=",
+		"1.5 s",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("fade fragment is missing %q", want)
+		}
+	}
+
+	// Every placeholder hash must be a valid blurhash and its /img must load.
+	re := regexp.MustCompile(`/img\?hash=([^&"]+)&amp;w=64&amp;h=40`)
+	ms := re.FindAllStringSubmatch(html, -1)
+	if len(ms) != len(demos) {
+		t.Fatalf("placeholder images = %d, want %d", len(ms), len(demos))
+	}
+	for _, m := range ms {
+		hash, _ := url.QueryUnescape(m[1])
+		if !bh.IsValid(hash) {
+			t.Errorf("placeholder hash %q is invalid", hash)
+		}
+		r, err := http.Get(ts.URL + "/img?hash=" + m[1] + "&w=64&h=40")
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(r.Body)
+		r.Body.Close()
+		if err != nil {
+			t.Fatalf("placeholder /img (hash=%q raw=%q): %v", hash, m[1], err)
+		}
+		if b := img.Bounds(); b.Dx() != 64 || b.Dy() != 40 {
+			t.Errorf("placeholder bounds = %v, want 64x40", b)
+		}
+	}
+
+	// The nonce must change between renders so "reiniciar" really reloads.
+	r2, err := http.Get(ts.URL + "/fade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(r2.Body)
+	r2.Body.Close()
+	if string(b2) == html {
+		t.Error("two renders produced identical fragments (no cache-busting nonce)")
+	}
+}
+
+func TestFadeDelayClampAndFormat(t *testing.T) {
+	ts := newTestServer(t)
+	get := func(q string) string {
+		resp, err := http.Get(ts.URL + "/fade?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	if b := get("delay=999999"); !strings.Contains(b, "delay=10000&amp;v=") || !strings.Contains(b, "10.0 s") {
+		t.Errorf("delay=999999 was not clamped to 10 s: %s", b)
+	}
+	if b := get("delay=-50"); !strings.Contains(b, "delay=0&amp;v=") || !strings.Contains(b, "0 ms") {
+		t.Errorf("delay=-50 was not clamped to 0: %s", b)
+	}
+	if b := get("delay=abc"); !strings.Contains(b, "delay=1500&amp;v=") {
+		t.Errorf("invalid delay did not fall back to 1500: %s", b)
+	}
+	if b := get("delay=600"); !strings.Contains(b, "delay=600&amp;v=") || !strings.Contains(b, "600 ms") {
+		t.Errorf("delay=600 not rendered as 600 ms: %s", b)
+	}
+}
+
+func TestReal(t *testing.T) {
+	ts := newTestServer(t)
+	get := func(q string) (*http.Response, image.Image) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/real?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: status = %d", q, resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != "image/png" {
+			t.Errorf("%s: Content-Type = %q", q, ct)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", q, cc)
+		}
+		img, err := png.Decode(resp.Body)
+		if err != nil {
+			t.Fatalf("%s: png.Decode: %v", q, err)
+		}
+		return resp, img
+	}
+
+	for _, name := range []string{"sunset", "ocean", "city"} {
+		_, img := get("name=" + name + "&delay=0")
+		if b := img.Bounds(); b.Dx() != 640 || b.Dy() != 400 {
+			t.Errorf("%s: bounds = %v, want 640x400", name, b)
+		}
+	}
+
+	// Requested size is honored (and clamped to [8, 1024]).
+	if _, img := get("name=city&w=320&h=200&delay=0"); img.Bounds().Dx() != 320 || img.Bounds().Dy() != 200 {
+		t.Errorf("resized bounds = %v, want 320x200", img.Bounds())
+	}
+	if _, img := get("name=city&w=5000&h=1&delay=0"); img.Bounds().Dx() != 1024 || img.Bounds().Dy() != 8 {
+		t.Errorf("clamped bounds = %v, want 1024x8", img.Bounds())
+	}
+
+	// The artificial delay must actually be applied.
+	start := time.Now()
+	get("name=sunset&w=64&h=40&delay=150")
+	if d := time.Since(start); d < 130*time.Millisecond {
+		t.Errorf("delay=150 returned after %v, expected >= 130ms", d)
+	}
+
+	// Unknown demo name is a 404.
+	resp, err := http.Get(ts.URL + "/real?name=nope&delay=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown name: status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestDemoImages(t *testing.T) {
+	seen := map[string]string{}
+	for _, d := range demos {
+		img := d.draw()
+		if b := img.Bounds(); b.Dx() != 640 || b.Dy() != 400 {
+			t.Errorf("%s: bounds = %v, want 640x400", d.name, b)
+		}
+		hash, err := bh.Encode(img, d.x, d.y)
+		if err != nil {
+			t.Fatalf("%s: %v", d.name, err)
+		}
+		if !bh.IsValid(hash) {
+			t.Errorf("%s: invalid hash %q", d.name, hash)
+		}
+		if other, dup := seen[hash]; dup {
+			t.Errorf("%s and %s produce the same hash %q", d.name, other, hash)
+		}
+		seen[hash] = d.name
+	}
+}
+
+func TestFormatDelay(t *testing.T) {
+	for _, tc := range []struct {
+		ms   int
+		want string
+	}{{0, "0 ms"}, {600, "600 ms"}, {1000, "1.0 s"}, {1500, "1.5 s"}, {10000, "10.0 s"}} {
+		if got := formatDelay(tc.ms); got != tc.want {
+			t.Errorf("formatDelay(%d) = %q, want %q", tc.ms, got, tc.want)
+		}
+	}
+}
+
+func TestResizeTo(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 80, 40))
+	for y := 0; y < 40; y++ {
+		for x := 0; x < 80; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{R: 10, G: 120, B: 240, A: 255})
+		}
+	}
+	dst := resizeTo(src, 16, 8)
+	if b := dst.Bounds(); b.Dx() != 16 || b.Dy() != 8 {
+		t.Fatalf("bounds = %v, want 16x8", b)
+	}
+	if c := dst.NRGBAAt(3, 3); c.R != 10 || c.G != 120 || c.B != 240 || c.A != 255 {
+		t.Errorf("pixel = %v", c)
 	}
 }

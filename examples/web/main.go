@@ -19,6 +19,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +49,8 @@ func (s *server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /encode", s.handleEncode)
 	mux.HandleFunc("POST /decode", s.handleDecode)
 	mux.HandleFunc("GET /img", s.handleImg)
+	mux.HandleFunc("GET /fade", s.handleFade)
+	mux.HandleFunc("GET /real", s.handleReal)
 	return mux
 }
 
@@ -74,6 +77,21 @@ type decodeResult struct {
 	W, H     int
 	PunchStr string
 	Elapsed  string
+}
+
+type fadeItem struct {
+	Name           string
+	Label          string
+	Hash           string
+	X, Y           int
+	PlaceholderURL string
+	RealURL        string
+}
+
+type fadePage struct {
+	Delay    int
+	DelayStr string
+	Items    []fadeItem
 }
 
 func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -187,6 +205,227 @@ func (s *server) handleImg(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	_ = png.Encode(w, img)
+}
+
+// demo is one of the procedural pictures used by the fade simulation.
+type demo struct {
+	name  string
+	label string
+	x, y  int // components for the placeholder hash
+	draw  func() image.Image
+}
+
+var demos = []demo{
+	{"sunset", "Pôr do sol", 4, 3, sampleImage},
+	{"ocean", "Oceano", 3, 3, oceanImage},
+	{"city", "Cidade à noite", 5, 4, cityImage},
+}
+
+func findDemo(name string) (demo, bool) {
+	for _, d := range demos {
+		if d.name == name {
+			return d, true
+		}
+	}
+	return demo{}, false
+}
+
+// handleFade renders the simulated "blurhash placeholder -> real image" tiles.
+func (s *server) handleFade(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	delay := clampInt(atoiDefault(q.Get("delay"), 1500), 0, 10000)
+	nonce := strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	page := fadePage{Delay: delay, DelayStr: formatDelay(delay)}
+	for _, d := range demos {
+		hash, err := bh.Encode(d.draw(), d.x, d.y)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		page.Items = append(page.Items, fadeItem{
+			Name:  d.name,
+			Label: d.label,
+			Hash:  hash,
+			X:     d.x,
+			Y:     d.y,
+			// 64x40 keeps the 16:10 aspect of the 640x400 demo images.
+			PlaceholderURL: "/img?hash=" + url.QueryEscape(hash) + "&w=64&h=40&punch=1",
+			RealURL:        fmt.Sprintf("/real?name=%s&w=640&h=400&delay=%d&v=%s", d.name, delay, nonce),
+		})
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = tmpl.ExecuteTemplate(w, "fade", page)
+}
+
+// handleReal serves the "real" picture after an artificial server-side delay,
+// simulating a slow network so the blurhash placeholder is visible first.
+func (s *server) handleReal(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	d, ok := findDemo(q.Get("name"))
+	if !ok {
+		http.Error(w, "unknown demo image", http.StatusNotFound)
+		return
+	}
+	width := clampInt(atoiDefault(q.Get("w"), 640), minDim, maxDim)
+	height := clampInt(atoiDefault(q.Get("h"), 400), minDim, maxDim)
+	delay := clampInt(atoiDefault(q.Get("delay"), 1500), 0, 10000)
+
+	if delay > 0 {
+		timer := time.NewTimer(time.Duration(delay) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+	}
+
+	img := d.draw()
+	if b := img.Bounds(); b.Dx() != width || b.Dy() != height {
+		img = resizeTo(img, width, height)
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = png.Encode(w, img)
+}
+
+func formatDelay(ms int) string {
+	if ms >= 1000 {
+		return fmt.Sprintf("%.1f s", float64(ms)/1000)
+	}
+	return fmt.Sprintf("%d ms", ms)
+}
+
+// resizeTo scales img to exactly w x h with a box filter.
+func resizeTo(img image.Image, w, h int) *image.NRGBA {
+	b := img.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		y0, y1 := y*sh/h, (y+1)*sh/h
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for x := 0; x < w; x++ {
+			x0, x1 := x*sw/w, (x+1)*sw/w
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var sr, sg, sb, sa uint64
+			for sy := y0; sy < y1; sy++ {
+				for sx := x0; sx < x1; sx++ {
+					r, g, bl, a := img.At(b.Min.X+sx, b.Min.Y+sy).RGBA()
+					sr += uint64(r)
+					sg += uint64(g)
+					sb += uint64(bl)
+					sa += uint64(a)
+				}
+			}
+			n := uint64((x1 - x0) * (y1 - y0))
+			dst.Set(x, y, color.RGBA64{
+				R: uint16(sr / n), G: uint16(sg / n), B: uint16(sb / n), A: uint16(sa / n),
+			})
+		}
+	}
+	return dst
+}
+
+/* ---------- procedural demo images (640x400) ---------- */
+
+func hash01(n int) float64 {
+	v := uint32(n)*2654435761 + 0x9e3779b9
+	v ^= v >> 15
+	v *= 2246822519
+	v ^= v >> 13
+	return float64(v&0xffff) / 65535
+}
+
+func rgba8(r, g, b float64) color.NRGBA {
+	return color.NRGBA{
+		R: uint8(clamp01(r)*255 + 0.5),
+		G: uint8(clamp01(g)*255 + 0.5),
+		B: uint8(clamp01(b)*255 + 0.5),
+		A: 255,
+	}
+}
+
+// oceanImage draws a bright sky with a few clouds over a turquoise sea.
+func oceanImage() image.Image {
+	const w, h = 640, 400
+	const horizon = 0.44
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	clouds := [][3]float64{{0.24, 0.17, 0.15}, {0.62, 0.11, 0.19}, {0.83, 0.25, 0.11}}
+	for y := 0; y < h; y++ {
+		fy := float64(y) / float64(h)
+		for x := 0; x < w; x++ {
+			fx := float64(x) / float64(w)
+			var r, g, b float64
+			if fy < horizon {
+				t := fy / horizon
+				r, g, b = lerp(0.26, 0.86, t), lerp(0.55, 0.94, t), lerp(0.92, 1.0, t)
+				for _, c := range clouds {
+					dx := (fx - c[0]) / c[2]
+					dy := (fy - c[1]) / (c[2] * 0.34)
+					if d := dx*dx + dy*dy; d < 1 {
+						k := (1 - d) * 0.8
+						r, g, b = lerp(r, 1, k), lerp(g, 1, k), lerp(b, 1, k)
+					}
+				}
+			} else {
+				t := clamp01((fy - horizon) / (1 - horizon))
+				r, g, b = lerp(0.08, 0.01, t), lerp(0.62, 0.17, t), lerp(0.74, 0.40, t)
+				wave := math.Sin(fx*26+fy*34+math.Sin(fx*9)*2.0)*0.5 + 0.5
+				k := (wave - 0.5) * 0.18 * (1 - t*0.6)
+				r, g, b = r+k*0.8, g+k, b+k
+			}
+			img.SetNRGBA(x, y, rgba8(r, g, b))
+		}
+	}
+	return img
+}
+
+// cityImage draws a night skyline with lit windows.
+func cityImage() image.Image {
+	const w, h = 640, 400
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	// night sky: deep indigo at the top to violet near the roofs
+	for y := 0; y < h; y++ {
+		t := float64(y) / float64(h)
+		sky := rgba8(lerp(0.03, 0.20, t), lerp(0.04, 0.10, t), lerp(0.16, 0.34, t))
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, sky)
+		}
+	}
+	// stars
+	for i := 0; i < 160; i++ {
+		x := int(hash01(i*2+1) * (w - 1))
+		y := int(hash01(i*2+2) * h * 0.5)
+		b := 0.55 + 0.45*hash01(i*3)
+		img.SetNRGBA(x, y, rgba8(b, b, b*1.05))
+	}
+	// buildings with windows
+	seed := 7
+	for x := 0; x < w; {
+		bw := 44 + int(hash01(seed)*42)
+		bh := 130 + int(hash01(seed+1)*180)
+		top := h - bh
+		body := rgba8(0.05+0.03*hash01(seed+2), 0.06, 0.14+0.04*hash01(seed+3))
+		for yy := top; yy < h; yy++ {
+			for xx := x; xx < x+bw && xx < w; xx++ {
+				c := body
+				wx, wy := (xx-x-4)%10, (yy-top-6)%12
+				if wx >= 0 && wx < 5 && wy >= 0 && wy < 6 && hash01(seed*131+xx*7+yy*13) > 0.45 {
+					warm := hash01(seed*17 + xx*3 + yy*5)
+					c = rgba8(1.0, 0.70+0.25*warm, 0.35+0.25*warm)
+				}
+				img.SetNRGBA(xx, yy, c)
+			}
+		}
+		x += bw + 3
+		seed += 5
+	}
+	return img
 }
 
 func atoiDefault(s string, def int) int {

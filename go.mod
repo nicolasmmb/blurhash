@@ -1,6 +1,6 @@
 module github.com/nicolasmmb/blurhash
 
-go 1.21
+go 1.22
 
 require (
 	github.com/bbrks/go-blurhash v1.2.0

@@ -7,7 +7,7 @@ Implementação completa de [BlurHash](https://blurhash.com) em Go puro:
 - Utilitários: `Components`, `IsValid`, `Encode`/`Decode` com pools internos (seguros para uso concorrente).
 - **SIMD sem CGO e sem assembly próprio**: usa somente o pacote experimental `simd/archsimd` (AVX2+FMA) em builds `amd64` com `GOEXPERIMENT=simd`; todo o resto (arm64, amd64 sem o experimento, CPUs sem AVX2/FMA) usa kernels escalares em Go puro.
 
-O módulo está em `blurhash/` (módulo `github.com/nicolasmmb/blurhash` — troque o path no `go.mod` se for publicar em outro lugar).
+O módulo é `github.com/nicolasmmb/blurhash` (Go 1.22+; os kernels SIMD em amd64 exigem Go 1.26+ com `GOEXPERIMENT=simd`).
 
 ## Uso
 
@@ -92,6 +92,17 @@ func (d *Decoder) DecodeInto(dst draw.Image, hash string, punch float64) error
 - Componentes: `1..9` por eixo. `xComponents`/`yComponents` fora disso retornam `ErrInvalidComponents`.
 - Erros são sentinelas (`ErrInvalidHash`, `ErrInvalidDimensions`, `ErrInvalidPunch`, `ErrNilImage`) — use `errors.Is`.
 - `DecodeInto` aceita qualquer `draw.Image`; `*image.RGBA` e `*image.NRGBA` são preenchidos diretamente (sem imagem temporária).
+
+## Exemplo web (htmx)
+
+`examples/web` é uma POC em Go + htmx (sem build de frontend): escolha uma imagem (ou use a imagem de exemplo) para ver o hash gerado e já decodificado lado a lado, ou cole um hash qualquer para decodificá-lo com largura, altura e punch.
+
+```sh
+go run ./examples/web          # http://127.0.0.1:8787
+go run ./examples/web -addr :9000
+```
+
+O htmx (via CDN) só faz `hx-post`/`hx-get` e troca fragmentos HTML; `Encode`/`DecodePunch` rodam no servidor com esta lib. Rotas: `GET /`, `POST /encode` (multipart `image`, `x`, `y` ou `?sample=1`), `POST /decode` (`hash`, `w`, `h`, `punch`), `GET /img?hash=…&w=…&h=…&punch=…` (PNG). Detalhes em [`examples/web/README.md`](examples/web/README.md).
 
 ## Performance
 
@@ -258,7 +269,8 @@ Benchmarks no Alpine arm64 (container, 10 vCPUs; o paralelismo rende um pouco me
 | `Dockerfile` | build multi-stage (`golang:1.26-alpine` → `alpine:3.22`) para rodar os testes |
 | `scripts/test-alpine.sh` | suíte em Alpine + validação AVX2 sob QEMU + benchmarks opcionais |
 | `.github/workflows/ci.yml` | CI: testes (amd64 SIMD+race, amd64 scalar, arm64 Linux, macOS arm64) e benchmarks com artefatos |
-| `benchmarks/` | saída bruta de `go test -bench` dos runners da última run |
+| `benchmarks/` | saída bruta de `go test -bench` dos runners da última run e `SUMMARY.md` consolidado |
+| `examples/web/` | POC web em Go + htmx: gera o hash de uma imagem e decodifica hashes |
 
 ## Limitações / notas
 

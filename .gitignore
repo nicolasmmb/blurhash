@@ -1,0 +1,4 @@
+# artefatos de build/teste
+*.test
+*.out
+*.prof

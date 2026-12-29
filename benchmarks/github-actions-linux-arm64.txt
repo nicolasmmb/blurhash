@@ -1,0 +1,45 @@
+goos: linux
+goarch: arm64
+pkg: github.com/nicolasmmb/blurhash
+BenchmarkEncode/mine/256x256/4x3-4         	    9414	    117742 ns/op	     649 B/op	      11 allocs/op
+BenchmarkEncode/mine-seq/256x256/4x3-4     	    3928	    304931 ns/op	     179 B/op	       2 allocs/op
+BenchmarkEncode/bbrks/256x256/4x3-4        	    1010	   1182883 ns/op	   14680 B/op	       6 allocs/op
+BenchmarkEncode/buckket/256x256/4x3-4      	     324	   3679610 ns/op	  277107 B/op	   65561 allocs/op
+BenchmarkEncode/mine/1024x768/4x3-4        	    1250	    952348 ns/op	     709 B/op	      11 allocs/op
+BenchmarkEncode/mine-seq/1024x768/4x3-4    	     330	   3593288 ns/op	     305 B/op	       2 allocs/op
+BenchmarkEncode/bbrks/1024x768/4x3-4       	      84	  14103691 ns/op	   51544 B/op	       6 allocs/op
+BenchmarkEncode/buckket/1024x768/4x3-4     	      26	  44809455 ns/op	 3197566 B/op	  786457 allocs/op
+BenchmarkEncode/mine/1920x1080/4x3-4       	     458	   2611756 ns/op	     980 B/op	      11 allocs/op
+BenchmarkEncode/mine-seq/1920x1080/4x3-4   	     100	  10532321 ns/op	     931 B/op	       2 allocs/op
+BenchmarkEncode/bbrks/1920x1080/4x3-4      	      31	  37034114 ns/op	   93144 B/op	       6 allocs/op
+BenchmarkEncode/buckket/1920x1080/4x3-4    	       9	 119107286 ns/op	 8388995 B/op	 2073625 allocs/op
+BenchmarkEncode/mine/1920x1080/9x9-4       	     259	   4518529 ns/op	    1650 B/op	      11 allocs/op
+BenchmarkEncode/mine-seq/1920x1080/9x9-4   	      67	  17839177 ns/op	    2467 B/op	       2 allocs/op
+BenchmarkEncode/bbrks/1920x1080/9x9-4      	       5	 249593637 ns/op	  223737 B/op	       9 allocs/op
+BenchmarkEncode/buckket/1920x1080/9x9-4    	       2	 585229530 ns/op	 8530480 B/op	 2073705 allocs/op
+BenchmarkEncode/mine/3840x2160/4x3-4       	     121	   9942746 ns/op	    3127 B/op	      11 allocs/op
+BenchmarkEncode/mine-seq/3840x2160/4x3-4   	      30	  38451462 ns/op	    5061 B/op	       2 allocs/op
+BenchmarkEncode/bbrks/3840x2160/4x3-4      	       7	 148484245 ns/op	  180569 B/op	       6 allocs/op
+BenchmarkEncode/buckket/3840x2160/4x3-4    	       3	 477599936 ns/op	33364645 B/op	 8294425 allocs/op
+BenchmarkDecode/mine/32x32-4               	  108199	     11047 ns/op	    4224 B/op	       3 allocs/op
+BenchmarkDecode/mine-seq/32x32-4           	  107533	     11058 ns/op	    4224 B/op	       3 allocs/op
+BenchmarkDecode/mine-reuse/32x32-4         	  118010	     10157 ns/op	      64 B/op	       1 allocs/op
+BenchmarkDecode/bbrks/32x32-4              	   41806	     28634 ns/op	    6240 B/op	       5 allocs/op
+BenchmarkDecode/buckket/32x32-4            	    2899	    412683 ns/op	    4448 B/op	       3 allocs/op
+BenchmarkDecode/mine/256x256-4             	    6218	    197029 ns/op	  262844 B/op	      12 allocs/op
+BenchmarkDecode/mine-seq/256x256-4         	    2290	    510842 ns/op	  262277 B/op	       3 allocs/op
+BenchmarkDecode/mine-reuse/256x256-4       	    7356	    160546 ns/op	     630 B/op	      10 allocs/op
+BenchmarkDecode/bbrks/256x256-4            	     727	   1638285 ns/op	  276832 B/op	       5 allocs/op
+BenchmarkDecode/buckket/256x256-4          	      46	  25338297 ns/op	  262496 B/op	       3 allocs/op
+BenchmarkDecode/mine/1024x576-4            	     819	   1404570 ns/op	 2360304 B/op	      13 allocs/op
+BenchmarkDecode/mine-seq/1024x576-4        	     258	   4547265 ns/op	 2359566 B/op	       3 allocs/op
+BenchmarkDecode/mine-reuse/1024x576-4      	    1046	   1146676 ns/op	    2918 B/op	      10 allocs/op
+BenchmarkDecode/bbrks/1024x576-4           	      86	  15008159 ns/op	 2406752 B/op	       5 allocs/op
+BenchmarkDecode/buckket/1024x576-4         	       5	 226937341 ns/op	 2359648 B/op	       3 allocs/op
+BenchmarkDecode/mine/1920x1080-4           	     254	   4676038 ns/op	 8299432 B/op	      13 allocs/op
+BenchmarkDecode/mine-seq/1920x1080-4       	      78	  15580213 ns/op	 8299548 B/op	       3 allocs/op
+BenchmarkDecode/mine-reuse/1920x1080-4     	     310	   3857448 ns/op	   27832 B/op	      10 allocs/op
+BenchmarkDecode/bbrks/1920x1080-4          	      24	  52130539 ns/op	 8391648 B/op	       5 allocs/op
+BenchmarkDecode/buckket/1920x1080-4        	       2	 805065298 ns/op	 8298848 B/op	       3 allocs/op
+PASS
+ok  	github.com/nicolasmmb/blurhash	60.021s

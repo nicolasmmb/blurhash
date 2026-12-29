@@ -145,7 +145,8 @@ go test -run '^$' -bench 'Rows' .      # kernels vetoriais vs escalares (amd64 +
 - **O experimento é amd64-only.** Em Go 1.26.3 o `simd/archsimd` não tem tipos NEON para arm64 (só arquivos `*_amd64.go`). Por isso, neste Mac (arm64) os benchmarks acima são escalares.
 - **Custo do caminho SIMD:** ~120 linhas em um arquivo, uma checagem de feature por processo (`archsimd.X86.AVX2() && archsimd.X86.FMA()`), uma checagem por linha (`useSIMD`/`forceScalarKernels`/`w < 8` — 2 loads e branches previsíveis, < 0,2% de uma linha de 1920 px). Requer AVX2+FMA; se faltar, cai automaticamente no escalar.
 - **O que foi avaliado e descartado:** kernels NEON em assembly Go escritos à mão para arm64. Funcionavam (hashes idênticos; 3,7–4,6× nos kernels de linha e 1,5–2,6× ponta a ponta neste Mac), mas foram removidos para manter o custo baixo: ~230 linhas de `.s`/wrapper e três pegadinhas do assembler arm64 do Go (não há `VFADD`/`VFADDP` vetoriais; `VADD .S4` e `VADDV .S4` são inteiros; escrita escalar em `F0` zera os outros lanes de `V0`). Ficou preservado no branch local `exp/neon-arm64` caso o `archsimd` ganhe arm64.
-- **O que foi executado:** em arm64, todos os testes (unitários, compatibilidade byte-a-byte com `bbrks`, race, fuzz seeds) e os benchmarks. Para `amd64 && goexperiment.simd`: `go vet` e compilação de testes OK, e a suíte roda sob Rosetta — mas o Rosetta deste Mac não expõe AVX2/FMA, então os kernels AVX2 caem no fallback escalar e **não puderam ser executados aqui**. Num x86_64 com AVX2, rodar `GOEXPERIMENT=simd go test ./...` (os testes `TestSIMDKernelsMatchScalar` e `TestForceScalarMatchesSIMD` exercitam o caminho vetorial e comparam com o escalar).
+- **O que foi executado localmente:** em arm64, todos os testes (unitários, compatibilidade byte-a-byte com `bbrks`, race, fuzz seeds) e os benchmarks. Para `amd64 && goexperiment.simd`: `go vet`, compilação e suíte completa sob `qemu-x86_64-static -cpu max` (AVX2+FMA), incluindo `-d=checkptr`; o Rosetta deste Mac não tem AVX2, então localmente o binário amd64 sem QEMU roda o fallback.
+- **O que foi validado nos runners do GitHub Actions:** `vector kernels active: true` no `ubuntu-latest` (amd64 com AVX2+FMA real), suíte completa + `-race` (com checkptr) passando, e benchmarks reais de amd64/arm64/macOS — ver “GitHub Actions” abaixo.
 
 ## Correção e compatibilidade
 
@@ -168,6 +169,38 @@ go test -run '^$' -bench 'Rows' .   # kernels vetoriais vs escalares (amd64 + GO
 GOARCH=amd64 GOEXPERIMENT=simd go vet ./...
 GOARCH=amd64 GOEXPERIMENT=simd go test -c -o /tmp/bh_amd64.test . && /tmp/bh_amd64.test
 ```
+
+### GitHub Actions: testes e benchmarks em runners reais
+
+Repositório: <https://github.com/nicolasmmb/blurhash>. O workflow `.github/workflows/ci.yml` roda a cada push/PR (e em `workflow_dispatch`):
+
+- **`test`** — `ubuntu-latest` com `GOEXPERIMENT=simd` (+ `-race`), `ubuntu-latest` sem o experimento (fallback), `ubuntu-24.04-arm` e `macos-latest` (arm64). Todos passam; no job amd64 com SIMD o log mostra `vector kernels active: true`.
+- **`benchmark`** — `ubuntu-latest` (amd64, AVX2+FMA), `ubuntu-24.04-arm` e `macos-latest` rodam `go test -bench . -benchtime=1s`; o resultado bruto vai para o **job summary** de cada run e para os artefatos `bench-<runner>` (30 dias). Os arquivos da última run estão em [`benchmarks/`](benchmarks/).
+
+Dados da run [52572894902](https://github.com/nicolasmmb/blurhash/actions/runs/52572894902) (Go 1.26.12, runner `ubuntu-latest` com 4 vCPUs, AVX2+FMA ativo):
+
+**Kernels de linha (1920 px, 1 linha, AVX2 vetorial vs escalar):**
+
+| Kernel | AVX2 | escalar | ganho |
+|---|---:|---:|---:|
+| Encode, 4 componentes | 736 ns | 6,43 µs | 8,7× |
+| Encode, 9 componentes | 1,60 µs | 14,0 µs | 8,8× |
+| Decode, 4 componentes | 894 ns | 17,7 µs | 19,8× |
+| Decode, 9 componentes | 1,85 µs | 48,7 µs | 26,4× |
+
+**Ponta a ponta (amd64, 4 vCPUs):**
+
+| Caso | mine | mine (`Workers=1`) | bbrks | buckket | vs bbrks | vs buckket |
+|---|---:|---:|---:|---:|---:|---:|
+| Encode 1080p, 4x3 | 1,32 ms | 4,06 ms | 45,2 ms | 88,4 ms | 34,4× | 67× |
+| Encode 1080p, 9x9 | 2,07 ms | 6,18 ms | 437 ms | 449 ms | 211× | 216× |
+| Encode 4K, 4x3 | 5,06 ms | 15,7 ms | 237 ms | 337 ms | 47× | 66,5× |
+| Decode 1080p | 4,61 ms | 14,0 ms | 46,5 ms | 675 ms | 10,1× | 147× |
+| Decode 1080p (reuso) | 3,90 ms | — | — | — | — | — |
+
+Runners são compartilhados e ruidosos (o `bbrks` variou 42–45 ms no encode 1080p entre runs); compare sempre dentro da mesma run.
+
+**Lição de desempenho do caminho AVX2:** a primeira versão usava `archsimd.LoadFloat32x8Slice`/`StoreSlice`; cada acesso carrega uma checagem de bounds e um branch de panic, e o laço do encode compilou com ~150 instruções por bloco de 16 (só 1,2× sobre o escalar no runner). Trocando por `LoadFloat32x8`/`Store` em `*[8]float32` obtido de `unsafe.Pointer` (sempre `base + offset`, janela de 8 dentro da alocação, para o `checkptr` do `-race` aceitar), o kernel de encode foi de 7,20 µs para **736 ns** (9,8×) e o encode 1080p de 4,32 ms para **1,32 ms**; o decode 1080p foi de 6,41 ms para **4,61 ms**. O código `unsafe` fica confinado a `kernels_amd64_simd.go` e é coberto pelos testes de equivalência vetorial×escalar.
 
 ### Testes em Alpine (Docker) e validação do caminho AVX2
 
@@ -224,6 +257,8 @@ Benchmarks no Alpine arm64 (container, 10 vCPUs; o paralelismo rende um pouco me
 | `bench_test.go` | benchmarks comparativos |
 | `Dockerfile` | build multi-stage (`golang:1.26-alpine` → `alpine:3.22`) para rodar os testes |
 | `scripts/test-alpine.sh` | suíte em Alpine + validação AVX2 sob QEMU + benchmarks opcionais |
+| `.github/workflows/ci.yml` | CI: testes (amd64 SIMD+race, amd64 scalar, arm64 Linux, macOS arm64) e benchmarks com artefatos |
+| `benchmarks/` | saída bruta de `go test -bench` dos runners da última run |
 
 ## Limitações / notas
 
